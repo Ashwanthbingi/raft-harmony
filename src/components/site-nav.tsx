@@ -20,7 +20,6 @@ export function SiteNav() {
         <NavLink to="/">Overview</NavLink>
         <NavLink to="/dashboard">Dashboard</NavLink>
         <NavLink to="/operations">Operations</NavLink>
-        <NavLink to="/logs">Logs</NavLink>
         <Link
           to="/dashboard"
           className="ml-1 rounded-full bg-foreground px-3.5 py-1.5 text-[12.5px] font-medium text-background transition-transform hover:scale-[1.02] active:scale-[0.98]"

@@ -4,7 +4,7 @@
 # ============================================================================
 # Stage 1: Build Stage
 # ============================================================================
-FROM node:20-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -15,27 +15,39 @@ COPY package.json package-lock.json bun.lock* ./
 # Using npm since package-lock.json is present and ensures reproducible builds
 RUN npm ci --legacy-peer-deps
 
-# Copy source code
-COPY src ./src
-COPY public ./public
+# Copy source code. .dockerignore keeps node_modules and build output out, so
+# the single COPY is enough — the earlier per-directory copies were redundant.
 COPY . ./
 
-# Build the frontend with Nitro node-server preset
-# This generates .output/server/ with index.mjs entry point
+# Build the frontend with the Nitro node-server preset.
+#
+# No VITE_* variable is needed here. The cluster layout is resolved by a server
+# function from RAFT_NODES at request time, which is what lets one image point
+# at different clusters; baking it in at build time did not.
+ENV NITRO_PRESET=node-server
 RUN npm run build
 
 # ============================================================================
 # Stage 2: Runtime Stage
 # ============================================================================
-FROM node:20-alpine
+FROM node:22-alpine
 
 WORKDIR /app
 
 # Install dumb-init for proper signal handling in containers
 RUN apk add --no-cache dumb-init
 
+<<<<<<< HEAD
 # Copy only the built artifacts from the builder stage
 # Keep the .output directory because the command below uses its server entry point.
+=======
+# Copy the built server.
+#
+# This was `COPY --from=builder /app/.output ./`, which copies the *contents*
+# of .output into /app — so the entry point landed at /app/server/index.mjs
+# while the CMD below looked for /app/.output/server/index.mjs, and the
+# container exited with "Cannot find module".
+>>>>>>> 9b5f876f (Improve Raft consensus, persistence, testing and observability)
 COPY --from=builder /app/.output ./.output
 
 # Set environment variables for the Node server
@@ -46,7 +58,11 @@ ENV PORT=3000
 # Expose the port the Nitro node-server runs on
 EXPOSE 3000
 
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -q -O /dev/null http://127.0.0.1:3000/ || exit 1
+
 # Use dumb-init to handle signals properly (PID 1 issue in containers)
+USER node
 ENTRYPOINT ["dumb-init", "--"]
 
 # Start the Nitro server

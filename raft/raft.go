@@ -1,8 +1,16 @@
 package raft
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"log"
+	"net"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,11 +19,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
-
-// Logger interface for structured logging (optional, or just use method)
-// We will implement a helper method.
-
-// Peer interface removed as per instructions.
 
 // State represents the current state of a Raft node.
 type State int
@@ -39,9 +42,71 @@ func (s State) String() string {
 	}
 }
 
+// MetricsRecorder is the set of instrumentation hooks the Raft package calls.
+// *metrics.RaftMetrics implements it. Declaring it here (rather than importing
+// the metrics package) keeps the dependency one-directional.
+type MetricsRecorder interface {
+	RecordElectionStarted()
+	RecordElectionDuration(seconds float64)
+	RecordTermChange()
+	RecordLeaderChange()
+	SetRaftState(state string)
+	SetIsLeader(isLeader bool)
+	RecordAppendEntries(peerID string, ok bool, seconds float64)
+	RecordRequestVote(peerID string, ok bool, seconds float64)
+	RecordInstallSnapshot(peerID string)
+	RecordEntriesReplicated(peerID string, count int)
+	SetReplicationLag(peerID string, lag float64)
+	RecordSnapshotGenerated(sizeBytes int, seconds float64)
+	RecordSnapshotInstalled()
+	RecordLogEntriesTruncated(count int)
+}
+
+// peerStats holds the real, observed replication state for one peer. Every
+// field here is written from an actual RPC result — nothing is estimated.
+type peerStats struct {
+	appendSent        uint64
+	appendFailed      uint64
+	votesRequested    uint64
+	votesGranted      uint64
+	entriesReplicated uint64
+	lastContact       time.Time
+	lastRTT           time.Duration
+	reachable         bool
+	everContacted     bool
+}
+
+// Options configures a Raft node. The zero value is what NewRaft uses.
+type Options struct {
+	// DataDir is where the bbolt database lives. Defaults to "data".
+	DataDir string
+	// ChaosEnabled turns on the failure-injection endpoints. Off by default.
+	ChaosEnabled bool
+	// EventBuffer is how many events to retain in memory. Defaults to 512.
+	EventBuffer int
+	// RaftAddr / HTTPAddr are recorded purely so the node can describe itself
+	// to the dashboard; they are not used for any consensus decision.
+	RaftAddr string
+	HTTPAddr string
+	// Apply, when set, is invoked synchronously for each committed entry and
+	// lastApplied only advances once it returns. That makes lastApplied mean
+	// "visible in the state machine", which is what WaitForApplied promises to
+	// a client that just issued a write. When Apply is nil the entry is sent on
+	// applyCh instead and the same guarantee holds only as far as the channel
+	// handoff.
+	Apply   func(*rpc.LogEntry)
+	Restore func([]byte) error
+	Capture func() []byte
+}
+
 // Raft implements a single node in the Raft cluster.
 type Raft struct {
-	mu sync.Mutex
+	mu       sync.Mutex
+	applyMu  sync.Mutex
+	restore  func([]byte) error
+	capture  func() []byte
+	fault    error
+	inFlight map[string]bool
 
 	id    string
 	peers []string
@@ -63,13 +128,21 @@ type Raft struct {
 	state    State
 	leaderId string
 
-	// Channels/Timers
-	electionTimer  *time.Timer
-	heartbeatTimer *time.Timer
-	lastHeartbeat  time.Time
+	// Timers
+	lastHeartbeat time.Time
+	// stepDownUntil suppresses campaigning after a deliberate step-down.
+	stepDownUntil time.Time
 
-	// Apply channel
-	applyCh chan *rpc.LogEntry
+	// Apply pipeline. Committed entries are queued under rf.mu and delivered to
+	// the state machine by runApplyLoop, so Raft never blocks on the state
+	// machine while holding its lock. applyCursor tracks what has been *queued*;
+	// lastApplied tracks what the state machine has actually absorbed. Keeping
+	// them separate is what lets WaitForApplied be truthful.
+	applyCh     chan *rpc.LogEntry
+	applyFn     func(*rpc.LogEntry)
+	applyQueue  []*rpc.LogEntry
+	applyCursor int32
+	applySignal chan struct{}
 
 	// Connection pool
 	muConns sync.Mutex
@@ -79,242 +152,468 @@ type Raft struct {
 	storage *PersistentStorage
 
 	// Snapshot metadata (for log compaction)
-	lastIncludedIndex int32 // Last log index included in snapshot
-	lastIncludedTerm  int32 // Term of last_included_index
+	lastIncludedIndex int32
+	lastIncludedTerm  int32
 
-	// Membership management for dynamic cluster changes
-	membership *MembershipConfig
+	// Observability
+	metrics          MetricsRecorder
+	events           *EventLog
+	chaos            *ChaosController
+	peerStats        map[string]*peerStats
+	startTime        time.Time
+	raftAddr         string
+	httpAddr         string
+	electionsStarted uint64
+	electionsWon     uint64
+	leaderChanges    uint64
+	termChanges      uint64
+	lastLeaderChange time.Time
+	electionStart    time.Time
 
-	// Metrics for observability
-	metrics interface{} // *metrics.RaftMetrics (avoid circular import)
+	// Lifecycle
+	stopCh      chan struct{}
+	workers     sync.WaitGroup
+	stopOnce    sync.Once
+	replicateCh chan struct{}
 }
 
-// NewRaft creates a new Raft node.
+// NewRaft creates a new Raft node with default options.
 func NewRaft(id string, peers []string, applyCh chan *rpc.LogEntry) *Raft {
-	// Initialize persistent storage
-	dbPath := fmt.Sprintf("data/raft_%s.db", id)
+	rf, err := NewRaftWithOptions(id, peers, applyCh, Options{})
+	if err != nil {
+		log.Fatalf("Failed to create raft node: %v", err)
+	}
+	return rf
+}
+
+// NewRaftWithOptions creates a new Raft node and returns an error instead of
+// exiting, so tests can spin clusters up and down in-process.
+func NewRaftWithOptions(id string, peers []string, applyCh chan *rpc.LogEntry, opts Options) (*Raft, error) {
+	if ok, _ := regexp.MatchString(`^[A-Za-z0-9_-]{1,64}$`, id); !ok {
+		return nil, fmt.Errorf("invalid node id %q", id)
+	}
+	peers = append([]string(nil), peers...)
+	sort.Strings(peers)
+	seen := map[string]bool{opts.RaftAddr: true}
+	for _, peer := range peers {
+		host, port, err := net.SplitHostPort(peer)
+		number, numErr := strconv.Atoi(port)
+		if err != nil || host == "" || numErr != nil || number < 1 || number > 65535 || seen[peer] {
+			return nil, fmt.Errorf("invalid, self, or duplicate peer %q", peer)
+		}
+		seen[peer] = true
+	}
+	dataDir := opts.DataDir
+	if dataDir == "" {
+		dataDir = "data"
+	}
+	dbPath := filepath.Join(dataDir, fmt.Sprintf("raft_%s.db", id))
+
 	storage, err := NewPersistentStorage(id, dbPath)
 	if err != nil {
-		log.Fatalf("Failed to initialize persistent storage: %v", err)
+		return nil, fmt.Errorf("failed to initialize persistent storage: %w", err)
 	}
 
-	// Load persisted state
 	currentTerm, votedFor, err := storage.LoadRaftState()
 	if err != nil {
-		log.Fatalf("Failed to load raft state: %v", err)
+		storage.Close()
+		return nil, fmt.Errorf("failed to load raft state: %w", err)
 	}
 
-	// Load snapshot metadata
-	lastIncludedIndex, lastIncludedTerm, err := storage.GetSnapshotMetadata()
+	snapshot, err := storage.LoadSnapshot()
 	if err != nil {
-		log.Fatalf("Failed to load snapshot metadata: %v", err)
+		storage.Close()
+		return nil, err
 	}
-
-	// Load log entries from storage (only entries after snapshot)
-	logLength, err := storage.GetLogLength()
-	if err != nil {
-		log.Fatalf("Failed to get log length: %v", err)
-	}
-
-	var logEntries []*rpc.LogEntry
-	if logLength > 0 {
-		// Load entries after the snapshot
-		startIndex := lastIncludedIndex + 1
-		if startIndex <= logLength {
-			entries, err := storage.GetLogEntries(startIndex, logLength)
-			if err != nil {
-				log.Fatalf("Failed to load log entries: %v", err)
-			}
-			logEntries = entries
-		} else {
-			logEntries = make([]*rpc.LogEntry, 0)
+	var lastIncludedIndex, lastIncludedTerm int32
+	if snapshot != nil {
+		lastIncludedIndex, lastIncludedTerm = snapshot.LastIncludedIndex, snapshot.LastIncludedTerm
+		if lastIncludedIndex < 1 || lastIncludedTerm < 1 || lastIncludedTerm > currentTerm || opts.Restore == nil {
+			storage.Close()
+			return nil, fmt.Errorf("invalid or unsupported snapshot")
 		}
-	} else {
-		logEntries = make([]*rpc.LogEntry, 0)
 	}
-
+	logEntries, commit, err := storage.loadLog(lastIncludedIndex)
+	if err != nil {
+		storage.Close()
+		return nil, err
+	}
+	previous := lastIncludedTerm
+	for _, entry := range logEntries {
+		if entry.Term < 1 || entry.Term < previous || entry.Term > currentTerm || strings.HasPrefix(entry.Command, "MEMBERSHIP ") {
+			storage.Close()
+			return nil, fmt.Errorf("unsupported configuration or invalid term at index %d", entry.Index)
+		}
+		previous = entry.Term
+	}
+	if currentTerm < 0 {
+		storage.Close()
+		return nil, fmt.Errorf("negative term")
+	}
+	if snapshot != nil {
+		if err := opts.Restore(snapshot.Data); err != nil {
+			storage.Close()
+			return nil, fmt.Errorf("restore snapshot: %w", err)
+		}
+	}
+	config, _ := json.Marshal(append([]string{id}, peers...))
+	if err = storage.bindConfiguration(config, lastIncludedIndex); err != nil {
+		storage.Close()
+		return nil, err
+	}
+	logLength := lastIncludedIndex + int32(len(logEntries))
 	rf := &Raft{
-		id:                id,
-		peers:             peers,
-		state:             Follower,
-		votedFor:          votedFor,
-		log:               logEntries,
-		nextIndex:         make(map[string]int32),
-		matchIndex:        make(map[string]int32),
-		applyCh:           applyCh,
+		id:         id,
+		peers:      peers,
+		state:      Follower,
+		votedFor:   votedFor,
+		log:        logEntries,
+		nextIndex:  make(map[string]int32),
+		matchIndex: make(map[string]int32),
+		applyCh:    applyCh,
+		applyFn:    opts.Apply, restore: opts.Restore, capture: opts.Capture, inFlight: make(map[string]bool),
+		applyCursor:       lastIncludedIndex,
+		applySignal:       make(chan struct{}, 1),
 		currentTerm:       currentTerm,
-		commitIndex:       lastIncludedIndex, // Snapshot entries are already committed
-		lastApplied:       lastIncludedIndex, // Snapshot is already applied
+		commitIndex:       commit,
+		lastApplied:       lastIncludedIndex,
 		lastHeartbeat:     time.Now(),
 		conns:             make(map[string]*grpc.ClientConn),
 		storage:           storage,
 		lastIncludedIndex: lastIncludedIndex,
 		lastIncludedTerm:  lastIncludedTerm,
-		membership:        NewMembershipConfig(peers),
+		events:            NewEventLog(id, opts.EventBuffer),
+		chaos:             NewChaosController(opts.ChaosEnabled),
+		peerStats:         make(map[string]*peerStats),
+		startTime:         time.Now(),
+		raftAddr:          opts.RaftAddr,
+		httpAddr:          opts.HTTPAddr,
+		stopCh:            make(chan struct{}),
+		replicateCh:       make(chan struct{}, 1),
 	}
 
-	// Initialize nextIndex and matchIndex for all peers
 	for _, peer := range peers {
 		rf.nextIndex[peer] = int32(len(rf.log)) + lastIncludedIndex + 1
 		rf.matchIndex[peer] = 0
+		rf.peerStats[peer] = &peerStats{}
 	}
 
-	logMsg := fmt.Sprintf("Raft node initialized: term=%d, logLength=%d, votedFor=%s, snapshot.lastIncludedIndex=%d",
-		currentTerm, logLength, votedFor, lastIncludedIndex)
-	log.Printf("[%s] %s", id, logMsg)
-	go rf.runElectionTimer()
-	return rf
+	rf.emitLocked(EventNodeStarted, SeverityInfo,
+		fmt.Sprintf("Node %s started as Follower in term %d", id, currentTerm),
+		map[string]any{
+			"logLength":         logLength,
+			"votedFor":          votedFor,
+			"lastIncludedIndex": lastIncludedIndex,
+			"peers":             peers,
+			"chaosEnabled":      opts.ChaosEnabled,
+		})
+
+	log.Printf("[%s] Raft node initialized: term=%d, logLength=%d, votedFor=%s, snapshot.lastIncludedIndex=%d",
+		id, currentTerm, logLength, votedFor, lastIncludedIndex)
+
+	if opts.Apply != nil {
+		for rf.lastApplied < commit {
+			rf.lastApplied++
+			opts.Apply(rf.log[rf.lastApplied-lastIncludedIndex-1])
+		}
+		rf.applyCursor = commit
+	} else {
+		rf.queueApplyLocked()
+	}
+	rf.workers.Go(rf.runApplyLoop)
+	rf.workers.Go(rf.runElectionTimer)
+	return rf, nil
 }
 
-// logf prints structured logs: [node=id][term=t][state=s] msg...
+// logf prints structured logs prefixed with the node id.
 func (rf *Raft) logf(format string, args ...any) {
-	// Note: We might be holding the lock when calling this, or not.
-	// Accessing state/term safely requires lock, but recursive locking is bad.
-	// For simplicity in this project, we assume single threaded log flow or careful usage.
-	// Ideally pass state/term in, or grab lock if safe.
-	// Here we will just use the values we have, assuming mainly called under lock or knowing race is just logging.
-
-	// Better: Dont call rf.GetState() if we already hold lock.
-	// We'll define a version that doesn't lock if we are inside.
-	// But `log` package is safe.
-
-	// Let's just format the prefix.
-	// NOTE: This access might race if not locked. Accepted for Resume Demo scope simplicity vs complexity of logger injection.
-	prefix := "[" + rf.id + "]"
-	log.Printf(prefix+format, args...)
+	log.Printf("["+rf.id+"] "+format, args...)
 }
 
-// Helper to get structured prefix arguments safely?
-// For now, simple logging consistent format:
-// [node=N][term=T][state=S] Message
-func (rf *Raft) info(msg string) {
-	log.Printf("[node=%s][term=%d][state=%s] %s", rf.id, rf.currentTerm, rf.state, msg)
+// ---------------------------------------------------------------------------
+// State transitions. These are the single place where state, term and leader
+// change, which is what makes the metrics and the event stream trustworthy.
+// ---------------------------------------------------------------------------
+
+// setStateLocked transitions to a new state. Caller must hold rf.mu.
+func (rf *Raft) setStateLocked(s State, why string) {
+	if rf.state == s {
+		return
+	}
+	old := rf.state
+	rf.state = s
+
+	if rf.metrics != nil {
+		rf.metrics.SetRaftState(s.String())
+		rf.metrics.SetIsLeader(s == Leader)
+	}
+
+	severity := SeverityInfo
+	if s == Leader {
+		severity = SeveritySuccess
+	} else if s == Candidate {
+		severity = SeverityWarn
+	}
+
+	rf.emitLocked(EventStateChange, severity,
+		fmt.Sprintf("%s → %s (%s)", old, s, why),
+		map[string]any{"from": old.String(), "to": s.String(), "reason": why})
 }
 
-// GetState returns current state and term.
+// setLeaderLocked records the currently known leader. Caller must hold rf.mu.
+func (rf *Raft) setLeaderLocked(leaderID, why string) {
+	if rf.leaderId == leaderID {
+		return
+	}
+	old := rf.leaderId
+	rf.leaderId = leaderID
+	rf.leaderChanges++
+	rf.lastLeaderChange = time.Now()
+
+	if rf.metrics != nil {
+		rf.metrics.RecordLeaderChange()
+	}
+
+	msg := fmt.Sprintf("Leader changed: %s → %s", displayLeader(old), displayLeader(leaderID))
+	rf.emitLocked(EventLeaderChange, SeverityWarn, msg+" ("+why+")",
+		map[string]any{"from": old, "to": leaderID, "reason": why})
+}
+
+func displayLeader(id string) string {
+	if id == "" {
+		return "none"
+	}
+	return id
+}
+
+// advanceTermLocked moves to a strictly higher term. Caller must hold rf.mu.
+// Returns true if the term actually changed.
+func (rf *Raft) advanceTermLocked(newTerm int32, why string) bool {
+	if newTerm <= rf.currentTerm {
+		return false
+	}
+	old := rf.currentTerm
+	rf.currentTerm = newTerm
+	rf.votedFor = ""
+	rf.termChanges++
+
+	if rf.metrics != nil {
+		rf.metrics.RecordTermChange()
+	}
+
+	rf.emitLocked(EventTermChange, SeverityInfo,
+		fmt.Sprintf("Term %d → %d (%s)", old, newTerm, why),
+		map[string]any{"from": old, "to": newTerm, "reason": why})
+	return true
+}
+
+// becomeFollowerLocked demotes to follower on seeing a higher term.
+// Caller must hold rf.mu.
+func (rf *Raft) becomeFollowerLocked(term int32, why string) {
+	if rf.advanceTermLocked(term, why) {
+		rf.setLeaderLocked("", why)
+	}
+	rf.setStateLocked(Follower, why)
+	if err := rf.storage.SaveRaftState(rf.currentTerm, rf.votedFor); err != nil {
+		rf.failLocked(err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Accessors used by the HTTP/observability layer
+// ---------------------------------------------------------------------------
+
+// GetState returns current state, term and known leader.
 func (rf *Raft) GetState() (State, int32, string) {
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 	return rf.state, rf.currentTerm, rf.leaderId
 }
 
+// ID returns this node's identifier.
+func (rf *Raft) ID() string { return rf.id }
+
+// RaftAddr returns the gRPC address this node was started with (reporting only).
+func (rf *Raft) RaftAddr() string { return rf.raftAddr }
+
+// HTTPAddr returns the HTTP address this node was started with (reporting only).
+func (rf *Raft) HTTPAddr() string { return rf.httpAddr }
+
+// PeerAddresses returns the configured peer Raft addresses.
+func (rf *Raft) PeerAddresses() []string {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	out := make([]string, len(rf.peers))
+	copy(out, rf.peers)
+	return out
+}
+
+// GetVotedFor returns the candidate this node voted for in the current term.
+func (rf *Raft) GetVotedFor() string {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.votedFor
+}
+
+// GetLeaderID returns the leader this node currently believes in ("" if none).
+func (rf *Raft) GetLeaderID() string {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.leaderId
+}
+
+// GetCurrentTerm returns the current Raft term.
+func (rf *Raft) GetCurrentTerm() int32 {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.currentTerm
+}
+
+// GetLastApplied returns the index of the last applied entry.
+func (rf *Raft) GetLastApplied() int32 {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.lastApplied
+}
+
+// GetCommitIndex returns the current commit index.
+func (rf *Raft) GetCommitIndex() int32 {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.commitIndex
+}
+
+// GetLastIncludedIndex returns the last index included in a snapshot.
+func (rf *Raft) GetLastIncludedIndex() int32 {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.lastIncludedIndex
+}
+
+// IsLeader returns true if this node is the current leader.
+func (rf *Raft) IsLeader() bool {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	return rf.state == Leader
+}
+
+// Uptime returns how long this node has been running.
+func (rf *Raft) Uptime() time.Duration { return time.Since(rf.startTime) }
+
+// WaitForApplied blocks until the entry at index has been applied to the state
+// machine, the node stops leading the given term, or the deadline passes.
+//
+// This is what makes a client write observably durable: without it, /set would
+// return before the entry was replicated and the "write latency" shown on the
+// dashboard would measure nothing but local append speed.
+func (rf *Raft) WaitForApplied(index int32, term int32, timeout time.Duration) error {
+	return rf.WaitForAppliedContext(context.Background(), index, term, timeout)
+}
+func (rf *Raft) WaitForAppliedContext(ctx context.Context, index, term int32, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(2 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		rf.mu.Lock()
+		applied := rf.lastApplied
+		curTerm := rf.currentTerm
+		isLeader := rf.state == Leader
+		rf.mu.Unlock()
+
+		if applied >= index && curTerm == term && isLeader {
+			return nil
+		}
+		if curTerm != term || !isLeader {
+			return fmt.Errorf("leadership lost before index %d was applied (term %d → %d)", index, term, curTerm)
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for index %d to be applied (lastApplied=%d)", index, applied)
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-rf.stopCh:
+			return fmt.Errorf("node is shutting down")
+		case <-ticker.C:
+		}
+	}
+}
+
+// SetMetrics attaches a metrics recorder to this Raft node.
+func (rf *Raft) SetMetrics(m interface{}) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if rec, ok := m.(MetricsRecorder); ok {
+		rf.metrics = rec
+		rec.SetRaftState(rf.state.String())
+		rec.SetIsLeader(rf.state == Leader)
+	} else if m != nil {
+		rf.logf("SetMetrics: supplied value does not implement raft.MetricsRecorder; metrics will not be recorded")
+	}
+}
+
 // Close closes the persistent storage.
 func (rf *Raft) Close() error {
+	rf.Shutdown()
 	if rf.storage != nil {
 		return rf.storage.Close()
 	}
 	return nil
 }
 
-// HandleRequestVote exposes logic to Transport layer.
-func (rf *Raft) HandleRequestVote(args *rpc.RequestVoteRequest) *rpc.RequestVoteResponse {
-	// Forward to internal method
+// Shutdown stops background goroutines and closes pooled connections. Safe to
+// call more than once.
+func (rf *Raft) Shutdown() {
+	rf.stopOnce.Do(func() {
+		rf.mu.Lock()
+		close(rf.stopCh)
+		rf.setStateLocked(Follower, "shutdown")
+		rf.mu.Unlock()
+		rf.muConns.Lock()
+		for _, c := range rf.conns {
+			c.Close()
+		}
+		rf.conns = make(map[string]*grpc.ClientConn)
+		rf.muConns.Unlock()
+		rf.workers.Wait()
+	})
+}
+
+func (rf *Raft) stopped() bool {
+	select {
+	case <-rf.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Transport helpers
+// ---------------------------------------------------------------------------
+
+// HandleRequestVote exposes vote handling to the transport layer. It returns an
+// error when chaos injection is dropping traffic from this peer, so the caller
+// observes a genuine RPC failure rather than a polite rejection.
+func (rf *Raft) HandleRequestVote(args *rpc.RequestVoteRequest) (*rpc.RequestVoteResponse, error) {
+	if rf.dropInbound(args.CandidateId) {
+		return nil, fmt.Errorf("node %s is unreachable", rf.id)
+	}
 	reply := &rpc.RequestVoteResponse{}
 	rf.RequestVote(args, reply)
-	return reply
+	return reply, nil
 }
 
-// HandleAppendEntries exposes logic to Transport layer.
-func (rf *Raft) HandleAppendEntries(args *rpc.AppendEntriesRequest) *rpc.AppendEntriesResponse {
+// HandleAppendEntries exposes log replication to the transport layer.
+func (rf *Raft) HandleAppendEntries(args *rpc.AppendEntriesRequest) (*rpc.AppendEntriesResponse, error) {
+	if rf.dropInbound(args.LeaderId) {
+		return nil, fmt.Errorf("node %s is unreachable", rf.id)
+	}
 	reply := &rpc.AppendEntriesResponse{}
 	rf.AppendEntries(args, reply)
-	return reply
-}
-
-// GenerateSnapshot creates and persists a snapshot at the given index
-// snapshotData should be the serialized application state (e.g., KV store)
-// This should be called when the log exceeds a size threshold
-func (rf *Raft) GenerateSnapshot(snapshotIndex int32, snapshotData []byte) error {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-
-	// Ensure snapshot index is not beyond our log
-	if snapshotIndex > rf.lastIncludedIndex+int32(len(rf.log)) {
-		return fmt.Errorf("snapshot index %d is beyond our log", snapshotIndex)
-	}
-
-	// Don't snapshot beyond lastApplied
-	if snapshotIndex > rf.lastApplied {
-		return fmt.Errorf("cannot snapshot beyond lastApplied (%d > %d)", snapshotIndex, rf.lastApplied)
-	}
-
-	// Get the term of the snapshot index
-	var snapshotTerm int32
-	logIndex := snapshotIndex - rf.lastIncludedIndex
-	if logIndex <= 0 {
-		// Entry is in previous snapshot
-		snapshotTerm = rf.lastIncludedTerm
-	} else if logIndex <= int32(len(rf.log)) {
-		snapshotTerm = rf.log[logIndex-1].Term
-	}
-
-	// Persist snapshot
-	if err := rf.storage.SaveSnapshot(snapshotIndex, snapshotTerm, snapshotData); err != nil {
-		return fmt.Errorf("failed to persist snapshot: %w", err)
-	}
-
-	// Discard log entries up to and including snapshotIndex
-	if logIndex > 0 {
-		rf.log = rf.log[logIndex:]
-	}
-
-	// Update snapshot metadata
-	rf.lastIncludedIndex = snapshotIndex
-	rf.lastIncludedTerm = snapshotTerm
-
-	rf.logf("Generated snapshot: index=%d, term=%d, dataSize=%d bytes, newLogLength=%d",
-		snapshotIndex, snapshotTerm, len(snapshotData), len(rf.log))
-
-	return nil
-}
-
-// InstallSnapshot handles InstallSnapshot RPC from leader
-// Returns true if snapshot was installed, false otherwise
-func (rf *Raft) InstallSnapshot(lastIncludedIndex, lastIncludedTerm int32, snapshotData []byte) bool {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-
-	// Reject if we already have entries beyond this snapshot
-	if lastIncludedIndex < rf.lastIncludedIndex {
-		rf.logf("Rejected snapshot: already have index %d >= %d", rf.lastIncludedIndex, lastIncludedIndex)
-		return false
-	}
-
-	// Remove log entries before lastIncludedIndex
-	logStartIndex := lastIncludedIndex - rf.lastIncludedIndex
-	if logStartIndex < 0 {
-		logStartIndex = 0
-	}
-
-	// Keep only entries after the snapshot
-	if int32(len(rf.log)) > logStartIndex {
-		rf.log = rf.log[logStartIndex:]
-	} else {
-		rf.log = make([]*rpc.LogEntry, 0)
-	}
-
-	// Update snapshot metadata
-	rf.lastIncludedIndex = lastIncludedIndex
-	rf.lastIncludedTerm = lastIncludedTerm
-
-	// Persist snapshot
-	if err := rf.storage.SaveSnapshot(lastIncludedIndex, lastIncludedTerm, snapshotData); err != nil {
-		rf.logf("Failed to persist snapshot: %v", err)
-		return false
-	}
-
-	// Update committed/applied index to at least lastIncludedIndex
-	if rf.commitIndex < lastIncludedIndex {
-		rf.commitIndex = lastIncludedIndex
-	}
-	if rf.lastApplied < lastIncludedIndex {
-		rf.lastApplied = lastIncludedIndex
-	}
-
-	rf.logf("Installed snapshot: index=%d, term=%d, dataSize=%d bytes, newLogLength=%d",
-		lastIncludedIndex, lastIncludedTerm, len(snapshotData), len(rf.log))
-
-	return true
+	return reply, nil
 }
 
 // getConn returns a cached connection or dials a new one.
@@ -326,8 +625,7 @@ func (rf *Raft) getConn(peerAddr string) (*grpc.ClientConn, error) {
 	}
 	rf.muConns.Unlock()
 
-	// Dial outside lock
-	conn, err := grpc.Dial(peerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(peerAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +633,10 @@ func (rf *Raft) getConn(peerAddr string) (*grpc.ClientConn, error) {
 	rf.muConns.Lock()
 	defer rf.muConns.Unlock()
 
-	// Double check
+	if rf.stopped() {
+		conn.Close()
+		return nil, fmt.Errorf("node stopped")
+	}
 	if existing, ok := rf.conns[peerAddr]; ok {
 		conn.Close()
 		return existing, nil
@@ -344,46 +645,36 @@ func (rf *Raft) getConn(peerAddr string) (*grpc.ClientConn, error) {
 	return conn, nil
 }
 
-// Metrics support methods
-
-// SetMetrics attaches a metrics instance to this Raft node
-func (rf *Raft) SetMetrics(m interface{}) {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	rf.metrics = m
+// statsFor returns (creating if needed) the stats record for a peer.
+// Caller must hold rf.mu.
+func (rf *Raft) statsFor(peer string) *peerStats {
+	ps, ok := rf.peerStats[peer]
+	if !ok {
+		ps = &peerStats{}
+		rf.peerStats[peer] = ps
+	}
+	return ps
 }
 
-// GetCurrentTerm returns the current Raft term
-func (rf *Raft) GetCurrentTerm() int32 {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	return rf.currentTerm
-}
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
 
-// GetLastApplied returns the index of the last applied entry
-func (rf *Raft) GetLastApplied() int32 {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	return rf.lastApplied
+func (rf *Raft) failLocked(err error) {
+	rf.fault = err
+	rf.logf("consensus stopped: %v", err)
+	rf.setStateLocked(Follower, "storage failure")
+	rf.setLeaderLocked("", "storage failure")
 }
-
-// GetCommitIndex returns the current commit index
-func (rf *Raft) GetCommitIndex() int32 {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	return rf.commitIndex
-}
-
-// GetLastIncludedIndex returns the last index included in snapshot
-func (rf *Raft) GetLastIncludedIndex() int32 {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	return rf.lastIncludedIndex
-}
-
-// IsLeader returns true if this node is the current leader
-func (rf *Raft) IsLeader() bool {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	return rf.state == Leader
+func (rf *Raft) Fault() error { rf.mu.Lock(); defer rf.mu.Unlock(); return rf.fault }
+func (rf *Raft) advanceCommitLocked(index int32) bool {
+	if index <= rf.commitIndex {
+		return true
+	}
+	if err := rf.storage.saveCommit(index); err != nil {
+		rf.failLocked(err)
+		return false
+	}
+	rf.commitIndex = index
+	return true
 }

@@ -3,6 +3,25 @@ main
 node1
 node2
 node3
+raft-node
+raft-node-local
+raft-node-local.exe
+raft-kv.exe
+*.exe
+
+# Per-node bbolt databases created by scripts/start_cluster.*
+data/
+
+# Frontend
+node_modules/
+.output/
+.nitro/
+.tanstack/
+dist/
+
+# Verification artifacts
+.verify-logs/
+.audit-tools/
 
 # Logs
 *.log

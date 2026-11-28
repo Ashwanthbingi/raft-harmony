@@ -3,6 +3,11 @@
 .gitignore
 .gitattributes
 
+.audit-tools/
+.verify-logs/
+.wrangler/
+cmd/node/.fuse_hidden*
+
 # Build artifacts
 *.o
 *.a
@@ -50,6 +55,13 @@ data/
 
 # Node modules (if any)
 node_modules/
+
+# Frontend build output — regenerated inside the image by `npm run build`,
+# so shipping a stale host copy only inflates the build context.
+.output/
+.nitro/
+.tanstack/
+dist/
 
 # Test coverage
 coverage/

@@ -11,6 +11,8 @@ import { useEffect, type ReactNode } from "react";
 
 import appCss from "../styles.css?url";
 import { reportLovableError } from "../lib/lovable-error-reporting";
+import { ClusterProvider } from "@/components/cluster-provider";
+import { Toaster } from "@/components/ui/sonner";
 
 function NotFoundComponent() {
   return (
@@ -34,7 +36,7 @@ function NotFoundComponent() {
   );
 }
 
-function ErrorComponent({ error, reset }: { error: Error; reset: () => void }) {
+function ErrorComponent({ error, reset }: { error: unknown; reset: () => void }) {
   console.error(error);
   const router = useRouter();
   useEffect(() => {
@@ -78,9 +80,16 @@ export const Route = createRootRouteWithContext<{ queryClient: QueryClient }>()(
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
       { title: "Raftline — Distributed Key-Value Store" },
-      { name: "description", content: "A fault-tolerant distributed key-value store built on the Raft consensus algorithm." },
+      {
+        name: "description",
+        content:
+          "A fault-tolerant distributed key-value store built on the Raft consensus algorithm.",
+      },
       { property: "og:title", content: "Raftline" },
-      { property: "og:description", content: "Consensus, replication, and observability — engineered with clarity." },
+      {
+        property: "og:description",
+        content: "Consensus, replication, and observability — engineered with clarity.",
+      },
       { property: "og:type", content: "website" },
       { name: "twitter:card", content: "summary_large_image" },
     ],
@@ -117,8 +126,14 @@ function RootComponent() {
 
   return (
     <QueryClientProvider client={queryClient}>
-      {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
-      <Outlet />
+      <ClusterProvider>
+        {/* Required: nested routes render here. Removing <Outlet /> breaks all child routes. */}
+        <Outlet />
+        {/* The KV console reports every write and every refusal through sonner.
+            Without this host mounted those toasts were created and discarded,
+            so failed operations produced no visible feedback at all. */}
+        <Toaster position="bottom-right" richColors closeButton />
+      </ClusterProvider>
     </QueryClientProvider>
   );
 }

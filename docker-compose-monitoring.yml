@@ -1,102 +1,26 @@
-# Extended docker-compose.yml with Prometheus, Grafana, and Frontend Dashboard
-version: '3.8'
-
+# Prometheus + Grafana overlay.
+#
+# This file used to redeclare all three nodes and the frontend, and had drifted
+# badly from docker-compose.yml: it passed no `command` at all, so every node
+# fell back to the image default and came up with the same id and no peers —
+# three separate single-node clusters rather than one cluster of three. Its
+# healthchecks also shelled out to curl, which the alpine runtime image does
+# not contain.
+#
+# It is now an overlay that adds only the monitoring services. Compose merges
+# the two files, so the cluster definition has exactly one source of truth:
+#
+#   docker compose -f docker-compose.yml -f docker-compose-monitoring.yml up --build
+#
+#   dashboard   http://localhost:8080
+#   prometheus  http://localhost:9090
+#   grafana     http://localhost:3001   (admin / admin)
+#
 services:
-  node1:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8001:8000"
-      - "9001:9000"
-    environment:
-      - NODE_ID=1
-      - PEERS=node2:9000,node3:9000
-    volumes:
-      - node1_data:/app/data
-    networks:
-      - raft-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-
-  node2:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8002:8000"
-      - "9002:9000"
-    environment:
-      - NODE_ID=2
-      - PEERS=node1:9000,node3:9000
-    volumes:
-      - node2_data:/app/data
-    networks:
-      - raft-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    depends_on:
-      - node1
-
-  node3:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    ports:
-      - "8003:8000"
-      - "9003:9000"
-    environment:
-      - NODE_ID=3
-      - PEERS=node1:9000,node2:9000
-    volumes:
-      - node3_data:/app/data
-    networks:
-      - raft-network
-    healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
-      interval: 10s
-      timeout: 5s
-      retries: 3
-    depends_on:
-      - node1
-
-  # Frontend Dashboard (TanStack Start + Nitro)
-  # Runs on port 8080, accessible via http://localhost:8080
-  # Provides UI for interacting with the Raft cluster
-  frontend:
-    build:
-      context: .
-      dockerfile: Dockerfile.frontend
-    container_name: raft-frontend
-    hostname: frontend
-    ports:
-      - "8080:3000"  # Frontend on port 3000 (Nitro node-server default), mapped to 8080 on host
-    environment:
-      # Backend node addresses for frontend client-side API calls (browser)
-      # Using host-mapped ports (8001-8003) so the browser can reach them via localhost
-      VITE_RAFT_NODES: "http://localhost:8001,http://localhost:8002,http://localhost:8003"
-      NODE_ENV: production
-      HOST: 0.0.0.0
-      PORT: 3000
-    networks:
-      - raft-network
-    restart: unless-stopped
-    depends_on:
-      - node1
-      - node2
-      - node3
-
-  # Prometheus: Time-series database for metrics
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus@sha256:3c42b892cf723fa54d2f262c37a0e1f80aa8c8ddb1da7b9b0df9455a35a7f893
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ./prometheus-rules.yml:/etc/prometheus/rules/alerts.yml:ro
@@ -105,40 +29,38 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=15d'
-      - '--web.enable-lifecycle'
     networks:
       - raft-network
+    restart: unless-stopped
     depends_on:
       - node1
       - node2
       - node3
 
-  # Grafana: Visualization and dashboarding
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana@sha256:121a7a9ece6dc10b969f1f96eed64b4f07dfac0d0b8abc070f7cb83bbde86f63
     ports:
-      - "3001:3000"  # Changed from 3000 to 3001 to avoid conflict with frontend on 3000 (internally)
+      # 3001 on the host: the frontend container already uses 3000 internally.
+      - "127.0.0.1:3001:3000"
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_INSTALL_PLUGINS=grafana-piechart-panel
     volumes:
       - grafana_data:/var/lib/grafana
       - ./grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
-      - ./grafana-dashboards:/etc/grafana/provisioning/dashboards:ro
+      # The provider config and the dashboards it points at are mounted as two
+      # separate files on purpose. Mounting the whole grafana-dashboards/
+      # directory as the search path made Grafana try to parse the provider
+      # YAML as a dashboard. Add a line here for each new dashboard JSON.
+      - ./grafana-dashboards/dashboards.yml:/etc/grafana/provisioning/dashboards/dashboards.yml:ro
+      - ./grafana-dashboards/raft-replication.json:/etc/grafana/dashboards/raft-replication.json:ro
     networks:
       - raft-network
+    restart: unless-stopped
     depends_on:
       - prometheus
 
 volumes:
-  node1_data:
-  node2_data:
-  node3_data:
   prometheus_data:
   grafana_data:
-
-networks:
-  raft-network:
-    driver: bridge

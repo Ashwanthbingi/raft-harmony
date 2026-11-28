@@ -1,10 +1,15 @@
 package raft
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
+	"time"
 
 	"distributed-kv-raft/rpc"
 	"go.etcd.io/bbolt"
@@ -12,11 +17,11 @@ import (
 
 // PersistentStorage provides durable storage for Raft state using BoltDB
 type PersistentStorage struct {
-	mu       sync.RWMutex
-	db       *bbolt.DB
-	dbPath   string
-	nodeID   string
-	buckets  persistenceBuckets
+	mu      sync.RWMutex
+	db      *bbolt.DB
+	dbPath  string
+	nodeID  string
+	buckets persistenceBuckets
 }
 
 // persistenceBuckets defines the bucket names in BoltDB
@@ -28,7 +33,15 @@ type persistenceBuckets struct {
 
 // NewPersistentStorage creates a new persistent storage instance
 func NewPersistentStorage(nodeID string, dbPath string) (*PersistentStorage, error) {
-	db, err := bbolt.Open(dbPath, 0600, nil)
+	// bbolt will not create missing parent directories, and the default path is
+	// "data/raft_<id>.db", so a fresh checkout would otherwise fail to start.
+	if dir := filepath.Dir(dbPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create data directory %s: %w", dir, err)
+		}
+	}
+
+	db, err := bbolt.Open(dbPath, 0600, &bbolt.Options{Timeout: 5 * time.Second})
 	if err != nil {
 		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
@@ -51,6 +64,19 @@ func NewPersistentStorage(nodeID string, dbPath string) (*PersistentStorage, err
 	}
 
 	return ps, nil
+}
+
+// Path returns the on-disk location of the bbolt database.
+func (ps *PersistentStorage) Path() string { return ps.dbPath }
+
+// SizeBytes returns the current size of the database file. This is the only
+// real "disk usage" figure this process can report without new dependencies.
+func (ps *PersistentStorage) SizeBytes() int64 {
+	info, err := os.Stat(ps.dbPath)
+	if err != nil {
+		return -1
+	}
+	return info.Size()
 }
 
 // initializeBuckets creates necessary buckets if they don't exist
@@ -127,195 +153,104 @@ func (ps *PersistentStorage) LoadRaftState() (currentTerm int32, votedFor string
 	return state.CurrentTerm, state.VotedFor, nil
 }
 
-// AppendLogEntry appends a new log entry and persists it
-func (ps *PersistentStorage) AppendLogEntry(entry *rpc.LogEntry) error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
+func readIndex(meta *bbolt.Bucket, name string, fallback int32) (int32, error) {
+	raw := meta.Get([]byte(name))
+	if raw == nil {
+		return fallback, nil
+	}
+	value, err := strconv.ParseInt(string(raw), 10, 32)
+	if err != nil || value < 0 {
+		return 0, fmt.Errorf("invalid %s metadata", name)
+	}
+	return int32(value), nil
+}
+func putIndex(meta *bbolt.Bucket, name string, value int32) error {
+	return meta.Put([]byte(name), []byte(strconv.FormatInt(int64(value), 10)))
+}
+func entryKey(index int32) []byte { return []byte(fmt.Sprintf("entry_%d", index)) }
 
+// replaceSuffix atomically rewrites conflicting entries and the absolute tail pointer.
+func (ps *PersistentStorage) replaceSuffix(entries []*rpc.LogEntry) error {
 	return ps.db.Update(func(tx *bbolt.Tx) error {
-		b := tx.Bucket([]byte(ps.buckets.logData))
+		logs := tx.Bucket([]byte(ps.buckets.logData))
 		meta := tx.Bucket([]byte(ps.buckets.metadata))
-
-		// Get the next index
-		nextIndexBytes := meta.Get([]byte("next_index"))
-		nextIndex := int32(1)
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &nextIndex)
-		}
-
-		// Serialize the entry
-		data, err := json.Marshal(entry)
+		next, err := readIndex(meta, "next_index", 1)
 		if err != nil {
 			return err
 		}
-
-		// Store with key: entry_<index>
-		key := fmt.Sprintf("entry_%d", nextIndex)
-		if err := b.Put([]byte(key), data); err != nil {
-			return err
+		first := entries[0].Index
+		if first < 1 || first > next {
+			return fmt.Errorf("invalid suffix start %d (next %d)", first, next)
 		}
-
-		// Update next_index
-		if err := meta.Put([]byte("next_index"), []byte(fmt.Sprintf("%d", nextIndex+1))); err != nil {
-			return err
-		}
-
-		log.Printf("[%s] Appended log entry: index=%d, term=%d, command=%s", ps.nodeID, nextIndex, entry.Term, entry.Command)
-		return nil
-	})
-}
-
-// GetLogEntry retrieves a specific log entry by index (1-indexed)
-func (ps *PersistentStorage) GetLogEntry(index int32) (*rpc.LogEntry, error) {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	var entry *rpc.LogEntry
-
-	err := ps.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket([]byte(ps.buckets.logData))
-		key := fmt.Sprintf("entry_%d", index)
-		data := b.Get([]byte(key))
-
-		if data == nil {
-			return nil // Entry doesn't exist
-		}
-
-		entry = &rpc.LogEntry{}
-		if err := json.Unmarshal(data, entry); err != nil {
-			return fmt.Errorf("failed to unmarshal log entry: %w", err)
-		}
-
-		return nil
-	})
-
-	return entry, err
-}
-
-// GetLogEntries retrieves all log entries from startIndex to endIndex (1-indexed, inclusive)
-func (ps *PersistentStorage) GetLogEntries(startIndex, endIndex int32) ([]*rpc.LogEntry, error) {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	var entries []*rpc.LogEntry
-
-	err := ps.db.View(func(tx *bbolt.Tx) error {
-		b := tx.Bucket([]byte(ps.buckets.logData))
-		meta := tx.Bucket([]byte(ps.buckets.metadata))
-
-		// Get total number of entries
-		nextIndexBytes := meta.Get([]byte("next_index"))
-		nextIndex := int32(1)
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &nextIndex)
-		}
-
-		// Ensure valid range
-		if startIndex < 1 {
-			startIndex = 1
-		}
-		if endIndex >= nextIndex {
-			endIndex = nextIndex - 1
-		}
-		if startIndex > endIndex {
-			return nil
-		}
-
-		// Retrieve entries in range
-		for i := startIndex; i <= endIndex; i++ {
-			key := fmt.Sprintf("entry_%d", i)
-			data := b.Get([]byte(key))
-			if data != nil {
-				entry := &rpc.LogEntry{}
-				if err := json.Unmarshal(data, entry); err != nil {
-					return err
-				}
-				entries = append(entries, entry)
+		for offset, entry := range entries {
+			if entry == nil || entry.Index != first+int32(offset) {
+				return fmt.Errorf("invalid suffix entry at %d", offset)
 			}
-		}
-
-		return nil
-	})
-
-	return entries, err
-}
-
-// GetLastLogIndex returns the index of the last log entry
-func (ps *PersistentStorage) GetLastLogIndex() (int32, error) {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	var lastIndex int32
-
-	err := ps.db.View(func(tx *bbolt.Tx) error {
-		meta := tx.Bucket([]byte(ps.buckets.metadata))
-		nextIndexBytes := meta.Get([]byte("next_index"))
-
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &lastIndex)
-			lastIndex-- // Convert from next_index to last_index
-		}
-
-		return nil
-	})
-
-	return lastIndex, err
-}
-
-// TruncateLog removes all log entries from startIndex onwards
-func (ps *PersistentStorage) TruncateLog(startIndex int32) error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
-	return ps.db.Update(func(tx *bbolt.Tx) error {
-		b := tx.Bucket([]byte(ps.buckets.logData))
-		meta := tx.Bucket([]byte(ps.buckets.metadata))
-
-		// Get total number of entries
-		nextIndexBytes := meta.Get([]byte("next_index"))
-		nextIndex := int32(1)
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &nextIndex)
-		}
-
-		// Delete all entries from startIndex onwards
-		for i := startIndex; i < nextIndex; i++ {
-			key := fmt.Sprintf("entry_%d", i)
-			if err := b.Delete([]byte(key)); err != nil {
+			data, err := json.Marshal(entry)
+			if err != nil {
+				return err
+			}
+			if err = logs.Put(entryKey(entry.Index), data); err != nil {
 				return err
 			}
 		}
-
-		// Update next_index
-		if err := meta.Put([]byte("next_index"), []byte(fmt.Sprintf("%d", startIndex))); err != nil {
-			return err
+		tail := first + int32(len(entries))
+		for index := tail; index < next; index++ {
+			if err := logs.Delete(entryKey(index)); err != nil {
+				return err
+			}
 		}
-
-		log.Printf("[%s] Truncated log from index %d", ps.nodeID, startIndex)
-		return nil
+		return putIndex(meta, "next_index", tail)
 	})
 }
-
-// GetLogLength returns the total number of log entries
-func (ps *PersistentStorage) GetLogLength() (int32, error) {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	var length int32
-
-	err := ps.db.View(func(tx *bbolt.Tx) error {
+func (ps *PersistentStorage) saveCommit(index int32) error {
+	return ps.db.Update(func(tx *bbolt.Tx) error {
+		return putIndex(tx.Bucket([]byte(ps.buckets.metadata)), "commit_index", index)
+	})
+}
+func (ps *PersistentStorage) loadLog(base int32) (entries []*rpc.LogEntry, commit int32, err error) {
+	err = ps.db.View(func(tx *bbolt.Tx) error {
 		meta := tx.Bucket([]byte(ps.buckets.metadata))
-		nextIndexBytes := meta.Get([]byte("next_index"))
-
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &length)
-			length-- // Convert from next_index to length
+		logs := tx.Bucket([]byte(ps.buckets.logData))
+		next, err := readIndex(meta, "next_index", 1)
+		if err != nil {
+			return err
 		}
-
+		if base > 0 && meta.Get([]byte("commit_index")) == nil {
+			return fmt.Errorf("legacy snapshot lacks a verified commit boundary; recover from a backup, not an automatic migration")
+		}
+		commit, err = readIndex(meta, "commit_index", base)
+		if err != nil {
+			return err
+		}
+		if base < 0 || next <= base || commit < base || commit >= next {
+			return fmt.Errorf("inconsistent snapshot %d, commit %d, next %d", base, commit, next)
+		}
+		for index := base + 1; index < next; index++ {
+			var entry rpc.LogEntry
+			if err := json.Unmarshal(logs.Get(entryKey(index)), &entry); err != nil {
+				return fmt.Errorf("entry %d: %w", index, err)
+			}
+			if entry.Index != index {
+				return fmt.Errorf("entry at %d claims index %d", index, entry.Index)
+			}
+			entries = append(entries, &entry)
+		}
 		return nil
 	})
-
-	return length, err
+	return
+}
+func (ps *PersistentStorage) bindConfiguration(config []byte, base int32) error {
+	return ps.db.Update(func(tx *bbolt.Tx) error {
+		meta := tx.Bucket([]byte(ps.buckets.metadata))
+		if prev := meta.Get([]byte("static_members")); prev != nil && !bytes.Equal(prev, config) {
+			return fmt.Errorf("fixed peer configuration differs from database; refusing to reinterpret quorum")
+		}
+		if err := putIndex(meta, "compacted_index", base); err != nil {
+			return err
+		}
+		return meta.Put([]byte("static_members"), config)
+	})
 }
 
 // Close closes the database connection
@@ -329,39 +264,33 @@ func (ps *PersistentStorage) Close() error {
 	return nil
 }
 
-// Stats returns storage statistics
-func (ps *PersistentStorage) Stats() map[string]interface{} {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	stats := make(map[string]interface{})
-
-	ps.db.View(func(tx *bbolt.Tx) error {
+// stats reads the retained suffix length without walking the log on every dashboard poll.
+func (ps *PersistentStorage) stats() (info StorageInfo, err error) {
+	info.Path, info.SizeBytes = ps.Path(), ps.SizeBytes()
+	err = ps.db.View(func(tx *bbolt.Tx) error {
 		meta := tx.Bucket([]byte(ps.buckets.metadata))
-		raftState := tx.Bucket([]byte(ps.buckets.raftState))
-
-		nextIndexBytes := meta.Get([]byte("next_index"))
-		logLength := int32(0)
-		if nextIndexBytes != nil {
-			fmt.Sscanf(string(nextIndexBytes), "%d", &logLength)
-			logLength--
+		next, err := readIndex(meta, "next_index", 1)
+		if err != nil {
+			return err
 		}
-
-		stateData := raftState.Get([]byte("state"))
+		base, err := readIndex(meta, "compacted_index", 0)
+		if err != nil {
+			return err
+		}
+		if base >= next {
+			return fmt.Errorf("invalid retained log bounds")
+		}
+		info.PersistedEntries = next - 1 - base
 		var state RaftState
-		if stateData != nil {
-			json.Unmarshal(stateData, &state)
+		if raw := tx.Bucket([]byte(ps.buckets.raftState)).Get([]byte("state")); raw != nil {
+			if err := json.Unmarshal(raw, &state); err != nil {
+				return err
+			}
 		}
-
-		stats["log_entries"] = logLength
-		stats["current_term"] = state.CurrentTerm
-		stats["voted_for"] = state.VotedFor
-		stats["db_path"] = ps.dbPath
-
+		info.PersistedTerm, info.PersistedVotedFor = state.CurrentTerm, state.VotedFor
 		return nil
 	})
-
-	return stats
+	return
 }
 
 // Snapshot represents a Raft snapshot
@@ -371,32 +300,35 @@ type Snapshot struct {
 	Data              []byte `json:"data"`                // serialized state machine data
 }
 
-// SaveSnapshot persists a snapshot to disk
-func (ps *PersistentStorage) SaveSnapshot(lastIncludedIndex, lastIncludedTerm int32, data []byte) error {
-	ps.mu.Lock()
-	defer ps.mu.Unlock()
-
-	snapshot := Snapshot{
-		LastIncludedIndex: lastIncludedIndex,
-		LastIncludedTerm:  lastIncludedTerm,
-		Data:              data,
+// saveSnapshot commits the image, its boundary, and both log pointers together.
+func (ps *PersistentStorage) saveSnapshot(snapshot Snapshot, previousBase, last, commit int32, keepSuffix bool) error {
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
 	}
-
 	return ps.db.Update(func(tx *bbolt.Tx) error {
 		meta := tx.Bucket([]byte(ps.buckets.metadata))
-		
-		snapshotData, err := json.Marshal(snapshot)
-		if err != nil {
-			return fmt.Errorf("failed to marshal snapshot: %w", err)
+		logs := tx.Bucket([]byte(ps.buckets.logData))
+		end := min(last, snapshot.LastIncludedIndex)
+		if !keepSuffix {
+			end = last
+			last = snapshot.LastIncludedIndex
 		}
-
-		if err := meta.Put([]byte("snapshot"), snapshotData); err != nil {
+		for index := previousBase + 1; index <= end; index++ {
+			if err := logs.Delete(entryKey(index)); err != nil {
+				return err
+			}
+		}
+		if err := putIndex(meta, "compacted_index", snapshot.LastIncludedIndex); err != nil {
 			return err
 		}
-
-		log.Printf("[%s] Saved snapshot: lastIncludedIndex=%d, dataSize=%d bytes", 
-			ps.nodeID, lastIncludedIndex, len(data))
-		return nil
+		if err := meta.Put([]byte("snapshot"), data); err != nil {
+			return err
+		}
+		if err := putIndex(meta, "next_index", max(last, snapshot.LastIncludedIndex)+1); err != nil {
+			return err
+		}
+		return putIndex(meta, "commit_index", max(commit, snapshot.LastIncludedIndex))
 	})
 }
 
@@ -427,30 +359,3 @@ func (ps *PersistentStorage) LoadSnapshot() (*Snapshot, error) {
 
 	return snapshot, err
 }
-
-// GetSnapshotMetadata returns snapshot metadata without loading full data
-func (ps *PersistentStorage) GetSnapshotMetadata() (lastIncludedIndex, lastIncludedTerm int32, err error) {
-	ps.mu.RLock()
-	defer ps.mu.RUnlock()
-
-	err = ps.db.View(func(tx *bbolt.Tx) error {
-		meta := tx.Bucket([]byte(ps.buckets.metadata))
-		snapshotData := meta.Get([]byte("snapshot"))
-
-		if snapshotData == nil {
-			return nil
-		}
-
-		var snapshot Snapshot
-		if err := json.Unmarshal(snapshotData, &snapshot); err != nil {
-			return err
-		}
-
-		lastIncludedIndex = snapshot.LastIncludedIndex
-		lastIncludedTerm = snapshot.LastIncludedTerm
-		return nil
-	})
-
-	return
-}
-

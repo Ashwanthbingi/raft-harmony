@@ -1,0 +1,31 @@
+name: Verify
+on: [push, pull_request]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version-file: go.mod}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm}
+      - run: npm ci --legacy-peer-deps
+      - run: bash scripts/verify.sh --race
+  compose-acceptance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      COMPOSE_PROJECT_NAME: rh-audit-ci
+      COMPOSE_FILE: docker-compose.yml:docker-compose-monitoring.yml
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and wait for the isolated cluster
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Check failover, recreation and monitoring
+        run: python3 scripts/acceptance.py rh-audit-ci
+      - name: Collect service diagnostics on failure
+        if: failure()
+        run: docker compose ps -a && docker compose logs --no-color --tail=80
+      - name: Stop only the CI stack and retain volumes
+        if: always()
+        run: docker compose down

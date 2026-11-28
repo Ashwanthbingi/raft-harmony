@@ -1,29 +1,28 @@
-# Development Dockerfile with hot-reload capability
-FROM golang:1.25-alpine
+# Development image.
+#
+# This used to build a binary to /build and then docker-compose.dev.yml
+# bind-mounted the host source tree over /build, which hid that binary: the
+# container started with `./raft-node` and exited immediately because the file
+# no longer existed. It also advertised "hot-reload capability" it did not have.
+#
+# It now runs from source instead. The module cache lives outside the mount, so
+# `go run` after an edit recompiles the changed packages only, and restarting a
+# single service picks up code changes without a rebuild.
+FROM golang:1.26.11-alpine
 
 WORKDIR /build
 
-# Install development tools
-RUN apk add --no-cache \
-    git \
-    ca-certificates \
-    build-base \
-    bash
+RUN apk add --no-cache git ca-certificates build-base bash
 
-# Copy go.mod and go.sum
+# Warm the module cache at /go/pkg/mod, which the source bind mount does not
+# cover, so a container restart does not re-download dependencies.
 COPY go.mod go.sum ./
-
-# Download dependencies
 RUN go mod download
 
-# Copy source code
 COPY . .
 
-# Build the application
-RUN CGO_ENABLED=0 GOOS=linux go build -o raft-node ./cmd/node/main.go
-
-# Run the application
 EXPOSE 8000 9000
 
-ENTRYPOINT ["./raft-node"]
-CMD ["-id", "1", "-http_addr", ":8000", "-raft_addr", ":9000"]
+# Build the package (cmd/node contains api.go as well as main.go), not the file.
+ENTRYPOINT ["go", "run", "./cmd/node"]
+CMD ["-id", "node1", "-http_addr", ":8000", "-raft_addr", ":9000", "-advertise_addr", "node1:9000"]

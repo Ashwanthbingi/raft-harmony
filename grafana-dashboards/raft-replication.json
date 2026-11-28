@@ -94,7 +94,7 @@
           "refId": "A"
         }
       ],
-      "title": "Log Size per Node",
+      "title": "Last Log Index per Node",
       "type": "timeseries"
     },
     {
@@ -139,7 +139,7 @@
       "pluginVersion": "8.0.0",
       "targets": [
         {
-          "expr": "raft_replication_lag",
+          "expr": "raft_replication_lag and on(instance) (raft_leader_id == 1)",
           "refId": "A"
         }
       ],

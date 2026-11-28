@@ -2,10 +2,23 @@ package metrics
 
 import (
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 )
 
-// RaftMetrics holds all Prometheus metrics for Raft consensus
+// RaftMetrics holds all Prometheus metrics for Raft consensus.
+//
+// Every metric declared here MUST have at least one call site that moves it.
+// If you add a metric, add the Record*/Set* helper below it and wire that
+// helper into the code path that actually produces the value. A metric that is
+// registered but never incremented is worse than no metric at all: Prometheus
+// will happily serve a permanent zero and dashboards will look healthy.
 type RaftMetrics struct {
+	// registry is this node's private registry. Using a per-node registry
+	// (instead of prometheus.DefaultRegisterer) lets multiple Raft nodes run
+	// inside a single process — which the integration tests do — without
+	// tripping duplicate-registration panics.
+	registry *prometheus.Registry
+
 	// State metrics
 	CurrentTerm prometheus.Gauge
 	LeaderID    prometheus.Gauge
@@ -20,10 +33,10 @@ type RaftMetrics struct {
 	LogEntriesReplicated prometheus.CounterVec
 
 	// Election metrics
-	ElectionsTotal    prometheus.Counter
-	ElectionDuration  prometheus.Histogram
-	TermChanges       prometheus.Counter
-	LeaderChanges     prometheus.Counter
+	ElectionsTotal   prometheus.Counter
+	ElectionDuration prometheus.Histogram
+	TermChanges      prometheus.Counter
+	LeaderChanges    prometheus.Counter
 
 	// RPC metrics
 	AppendEntriesTotal   prometheus.CounterVec
@@ -35,20 +48,24 @@ type RaftMetrics struct {
 	InstallSnapshotTotal prometheus.CounterVec
 
 	// Snapshot metrics
-	SnapshotGenerated     prometheus.Counter
-	SnapshotSize          prometheus.Histogram
-	SnapshotDuration      prometheus.Histogram
-	SnapshotInstalled     prometheus.Counter
-	LogEntriesTruncated   prometheus.Counter
+	SnapshotGenerated   prometheus.Counter
+	SnapshotSize        prometheus.Histogram
+	SnapshotDuration    prometheus.Histogram
+	SnapshotInstalled   prometheus.Counter
+	LogEntriesTruncated prometheus.Counter
 
 	// KV Store metrics
-	KVOperationsTotal prometheus.CounterVec
-	KVLatency         prometheus.HistogramVec
+	KVStoreKeys        prometheus.Gauge
+	KVOperationsTotal  prometheus.CounterVec
+	KVOperationsFailed prometheus.CounterVec
+	KVLatency          prometheus.HistogramVec
 }
 
-// NewRaftMetrics creates and registers all Raft metrics
+// NewRaftMetrics creates and registers all Raft metrics on a private registry.
 func NewRaftMetrics(nodeID string) *RaftMetrics {
 	m := &RaftMetrics{
+		registry: prometheus.NewRegistry(),
+
 		// State metrics
 		CurrentTerm: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "raft_current_term",
@@ -58,14 +75,14 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 
 		LeaderID: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "raft_leader_id",
-			Help:        "ID of the current leader (1 if leader, 0 otherwise)",
+			Help:        "1 if this node is the current leader, 0 otherwise",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 		}),
 
 		RaftState: *prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name:        "raft_state",
-				Help:        "Current state of the Raft node (1=Follower, 2=Candidate, 3=Leader)",
+				Help:        "Current state of the Raft node (1 for the active state, 0 for the others)",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"state"},
@@ -99,7 +116,7 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		ReplicationLag: *prometheus.NewGaugeVec(
 			prometheus.GaugeOpts{
 				Name:        "raft_replication_lag",
-				Help:        "Replication lag for each follower (entries behind)",
+				Help:        "Replication lag for each follower (entries behind the leader)",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"peer_id"},
@@ -108,7 +125,7 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		LogEntriesReplicated: *prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name:        "raft_log_entries_replicated_total",
-				Help:        "Total log entries replicated to peers",
+				Help:        "Total log entries successfully replicated to peers",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"peer_id"},
@@ -117,26 +134,26 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		// Election metrics
 		ElectionsTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "raft_elections_total",
-			Help:        "Total number of elections conducted",
+			Help:        "Total number of elections started by this node",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 		}),
 
 		ElectionDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
 			Name:        "raft_election_duration_seconds",
-			Help:        "Duration of election process in seconds",
+			Help:        "Time from starting an election to winning it, in seconds",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 			Buckets:     []float64{.01, .05, .1, .5, 1, 2, 5},
 		}),
 
 		TermChanges: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "raft_term_changes_total",
-			Help:        "Total number of term changes",
+			Help:        "Total number of term changes observed by this node",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 		}),
 
 		LeaderChanges: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "raft_leader_changes_total",
-			Help:        "Total number of leader changes",
+			Help:        "Total number of leader changes observed by this node",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 		}),
 
@@ -144,7 +161,7 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		AppendEntriesTotal: *prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name:        "raft_append_entries_total",
-				Help:        "Total AppendEntries RPC calls",
+				Help:        "Total AppendEntries RPC calls issued by this node",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"peer_id"},
@@ -172,7 +189,7 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		RequestVoteTotal: *prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name:        "raft_request_vote_total",
-				Help:        "Total RequestVote RPC calls",
+				Help:        "Total RequestVote RPC calls issued by this node",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"peer_id"},
@@ -200,7 +217,7 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		InstallSnapshotTotal: *prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name:        "raft_install_snapshot_total",
-				Help:        "Total InstallSnapshot RPC calls",
+				Help:        "Total InstallSnapshot RPC calls issued by this node",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"peer_id"},
@@ -218,10 +235,10 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 			Help:        "Snapshot size in bytes",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 			Buckets: []float64{
-				1024,           // 1 KB
-				10 * 1024,      // 10 KB
-				100 * 1024,     // 100 KB
-				1024 * 1024,    // 1 MB
+				1024,             // 1 KB
+				10 * 1024,        // 10 KB
+				100 * 1024,       // 100 KB
+				1024 * 1024,      // 1 MB
 				10 * 1024 * 1024, // 10 MB
 			},
 		}),
@@ -241,18 +258,38 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 
 		LogEntriesTruncated: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "raft_log_entries_truncated_total",
-			Help:        "Total log entries truncated by snapshots",
+			Help:        "Total log entries discarded by snapshot compaction",
 			ConstLabels: prometheus.Labels{"node_id": nodeID},
 		}),
 
 		// KV Store metrics
+		KVStoreKeys: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name:        "kv_store_keys",
+			Help:        "Number of keys currently held by the state machine",
+			ConstLabels: prometheus.Labels{"node_id": nodeID},
+		}),
+
 		KVOperationsTotal: *prometheus.NewCounterVec(
 			prometheus.CounterOpts{
 				Name:        "kv_operations_total",
-				Help:        "Total KV store operations",
+				Help:        "Total KV store operations that completed successfully",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
 			},
 			[]string{"operation"},
+		),
+
+		// prometheus-rules.yml has always alerted on
+		// rate(kv_operations_failed_total[5m]) > 0, but no such metric was ever
+		// registered, so the alert could not fire no matter how many requests
+		// the cluster refused. The counter now exists and is incremented at the
+		// point each request is actually rejected.
+		KVOperationsFailed: *prometheus.NewCounterVec(
+			prometheus.CounterOpts{
+				Name:        "kv_operations_failed_total",
+				Help:        "KV store operations rejected or failed, by reason",
+				ConstLabels: prometheus.Labels{"node_id": nodeID},
+			},
+			[]string{"operation", "reason"},
 		),
 
 		KVLatency: *prometheus.NewHistogramVec(
@@ -260,14 +297,15 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 				Name:        "kv_operation_latency_seconds",
 				Help:        "KV store operation latency in seconds",
 				ConstLabels: prometheus.Labels{"node_id": nodeID},
-				Buckets:     []float64{.001, .01, .05, .1, .5},
+				Buckets:     []float64{.0001, .001, .01, .05, .1, .5},
 			},
 			[]string{"operation"},
 		),
 	}
 
-	// Register all metrics
-	prometheus.MustRegister(
+	m.registry.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		m.CurrentTerm,
 		m.LeaderID,
 		&m.RaftState,
@@ -293,21 +331,142 @@ func NewRaftMetrics(nodeID string) *RaftMetrics {
 		m.SnapshotDuration,
 		m.SnapshotInstalled,
 		m.LogEntriesTruncated,
+		m.KVStoreKeys,
 		&m.KVOperationsTotal,
+		&m.KVOperationsFailed,
 		&m.KVLatency,
 	)
+
+	// Initialise the state gauge so `raft_state` exists from boot rather than
+	// appearing only after the first transition.
+	m.SetRaftState("Follower")
 
 	return m
 }
 
-// RecordGetMetrics records a GET operation in metrics
+// Registry exposes this node's registry so the HTTP layer can serve exactly
+// these metrics on /metrics.
+func (m *RaftMetrics) Registry() *prometheus.Registry { return m.registry }
+
+// ---------------------------------------------------------------------------
+// Instrumentation helpers. Each one is called from the code path that actually
+// performs the corresponding work — see raft/election.go, raft/log.go,
+// raft/raft.go and kv/store.go.
+// ---------------------------------------------------------------------------
+
+// RecordGetMetrics records a GET against the state machine.
 func (m *RaftMetrics) RecordGetMetrics(latency float64) {
 	m.KVOperationsTotal.WithLabelValues("GET").Inc()
 	m.KVLatency.WithLabelValues("GET").Observe(latency)
 }
 
-// RecordSetMetrics records a SET operation in metrics
+// RecordSetMetrics records a SET applied to the state machine.
 func (m *RaftMetrics) RecordSetMetrics(latency float64) {
 	m.KVOperationsTotal.WithLabelValues("SET").Inc()
 	m.KVLatency.WithLabelValues("SET").Observe(latency)
+}
+
+// RecordDeleteMetrics records a DELETE applied to the state machine.
+func (m *RaftMetrics) RecordDeleteMetrics(latency float64) {
+	m.KVOperationsTotal.WithLabelValues("DELETE").Inc()
+	m.KVLatency.WithLabelValues("DELETE").Observe(latency)
+}
+
+// SetKVStoreKeys publishes the current key count.
+func (m *RaftMetrics) SetKVStoreKeys(n int) { m.KVStoreKeys.Set(float64(n)) }
+
+// RecordKVFailure records a client operation the node refused or could not
+// complete. `reason` is the same machine-readable code the HTTP API returns to
+// the dashboard (NOT_LEADER, NO_QUORUM, APPLY_TIMEOUT, ...), so a spike in the
+// alert can be traced straight to the error the user saw.
+func (m *RaftMetrics) RecordKVFailure(operation, reason string) {
+	m.KVOperationsFailed.WithLabelValues(operation, reason).Inc()
+}
+
+// RecordElectionStarted is called every time this node becomes a candidate.
+func (m *RaftMetrics) RecordElectionStarted() { m.ElectionsTotal.Inc() }
+
+// RecordElectionDuration observes how long it took to win an election.
+func (m *RaftMetrics) RecordElectionDuration(seconds float64) {
+	m.ElectionDuration.Observe(seconds)
+}
+
+// RecordTermChange is called whenever currentTerm advances.
+func (m *RaftMetrics) RecordTermChange() { m.TermChanges.Inc() }
+
+// RecordLeaderChange is called whenever this node observes a different leader.
+func (m *RaftMetrics) RecordLeaderChange() { m.LeaderChanges.Inc() }
+
+// SetRaftState marks exactly one of the three states as active.
+func (m *RaftMetrics) SetRaftState(state string) {
+	for _, s := range []string{"Follower", "Candidate", "Leader"} {
+		if s == state {
+			m.RaftState.WithLabelValues(s).Set(1)
+		} else {
+			m.RaftState.WithLabelValues(s).Set(0)
+		}
+	}
+}
+
+// SetIsLeader publishes whether this node currently leads.
+func (m *RaftMetrics) SetIsLeader(isLeader bool) {
+	if isLeader {
+		m.LeaderID.Set(1)
+		return
+	}
+	m.LeaderID.Set(0)
+}
+
+// RecordAppendEntries records one outbound AppendEntries RPC and its outcome.
+func (m *RaftMetrics) RecordAppendEntries(peerID string, ok bool, seconds float64) {
+	m.AppendEntriesTotal.WithLabelValues(peerID).Inc()
+	m.AppendEntriesLatency.WithLabelValues(peerID).Observe(seconds)
+	if !ok {
+		m.AppendEntriesFailed.WithLabelValues(peerID).Inc()
+	}
+}
+
+// RecordRequestVote records one outbound RequestVote RPC and its outcome.
+func (m *RaftMetrics) RecordRequestVote(peerID string, ok bool, seconds float64) {
+	m.RequestVoteTotal.WithLabelValues(peerID).Inc()
+	m.RequestVoteLatency.WithLabelValues(peerID).Observe(seconds)
+	if !ok {
+		m.RequestVoteFailed.WithLabelValues(peerID).Inc()
+	}
+}
+
+// RecordInstallSnapshot records one outbound InstallSnapshot RPC.
+func (m *RaftMetrics) RecordInstallSnapshot(peerID string) {
+	m.InstallSnapshotTotal.WithLabelValues(peerID).Inc()
+}
+
+// RecordEntriesReplicated records entries acknowledged by a follower.
+func (m *RaftMetrics) RecordEntriesReplicated(peerID string, count int) {
+	if count <= 0 {
+		return
+	}
+	m.LogEntriesReplicated.WithLabelValues(peerID).Add(float64(count))
+}
+
+// SetReplicationLag publishes how many entries a follower is behind.
+func (m *RaftMetrics) SetReplicationLag(peerID string, lag float64) {
+	m.ReplicationLag.WithLabelValues(peerID).Set(lag)
+}
+
+// RecordSnapshotGenerated records a locally produced snapshot.
+func (m *RaftMetrics) RecordSnapshotGenerated(sizeBytes int, seconds float64) {
+	m.SnapshotGenerated.Inc()
+	m.SnapshotSize.Observe(float64(sizeBytes))
+	m.SnapshotDuration.Observe(seconds)
+}
+
+// RecordSnapshotInstalled records a snapshot received from the leader.
+func (m *RaftMetrics) RecordSnapshotInstalled() { m.SnapshotInstalled.Inc() }
+
+// RecordLogEntriesTruncated records entries discarded by compaction.
+func (m *RaftMetrics) RecordLogEntriesTruncated(count int) {
+	if count <= 0 {
+		return
+	}
+	m.LogEntriesTruncated.Add(float64(count))
 }

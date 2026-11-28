@@ -2,7 +2,9 @@ package raft
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
+
 	"time"
 
 	"distributed-kv-raft/rpc"
@@ -14,38 +16,78 @@ const (
 	heartbeatInterval  = 1000 * time.Millisecond
 )
 
+// lastLogInfoLocked returns the index and term of the last log entry, falling
+// back to the snapshot metadata when the in-memory log has been compacted away.
+// Caller must hold rf.mu.
+func (rf *Raft) lastLogInfoLocked() (int32, int32) {
+	if len(rf.log) > 0 {
+		last := rf.log[len(rf.log)-1]
+		return last.Index, last.Term
+	}
+	return rf.lastIncludedIndex, rf.lastIncludedTerm
+}
+
 // StartElection begins the election process.
 func (rf *Raft) StartElection() {
+	rf.startElectionAfter(0)
+}
+func (rf *Raft) startElectionAfter(timeout time.Duration) {
 	rf.mu.Lock()
-	rf.state = Candidate
+
+	// A paused (chaos-killed) node must not campaign, and a node that has just
+	// stepped down deliberately stays quiet long enough for a peer to win.
+	if rf.fault != nil || rf.stopped() || rf.state == Leader || time.Since(rf.lastHeartbeat) < timeout || rf.dropInboundAll() || rf.campaignSuppressedLocked() {
+		rf.mu.Unlock()
+		return
+	}
+
+	rf.setStateLocked(Candidate, "election timeout")
 	rf.currentTerm++
 	rf.votedFor = rf.id
+	rf.termChanges++
+	rf.electionsStarted++
+	rf.electionStart = time.Now()
 	term := rf.currentTerm
-	
+
+	if rf.metrics != nil {
+		rf.metrics.RecordTermChange()
+		rf.metrics.RecordElectionStarted()
+	}
+
 	// Persist state
 	if err := rf.storage.SaveRaftState(rf.currentTerm, rf.votedFor); err != nil {
-		rf.logf("Failed to persist raft state during election: %v", err)
+		rf.failLocked(err)
+		rf.mu.Unlock()
+		return
 	}
-	
-	// Get last log info
-	var lastLogIndex, lastLogTerm int32
-	if len(rf.log) > 0 {
-		lastEntry := rf.log[len(rf.log)-1]
-		lastLogIndex = lastEntry.Index
-		lastLogTerm = lastEntry.Term
+
+	lastLogIndex, lastLogTerm := rf.lastLogInfoLocked()
+	votesNeeded := (len(rf.peers)+1)/2 + 1
+
+	rf.emitLocked(EventElectionStarted, SeverityWarn,
+		fmt.Sprintf("Election started for term %d (need %d of %d votes)", term, votesNeeded, len(rf.peers)+1),
+		map[string]any{"term": term, "votesNeeded": votesNeeded, "lastLogIndex": lastLogIndex})
+
+	rf.lastHeartbeat = time.Now()
+	rf.setLeaderLocked("", "election")
+	if votesNeeded == 1 {
+		rf.becomeLeaderLocked()
+		rf.mu.Unlock()
+		return
 	}
 	rf.mu.Unlock()
 
-	// Reset timer
-	rf.resetElectionTimer()
-
-	votes := make(map[string]bool)
-	votes[rf.id] = true
-	votesNeeded := (len(rf.peers)+1)/2 + 1
+	votes := 1
 	rf.logf("Starting election for term %d. Need %d votes.", term, votesNeeded)
 
 	for _, peer := range rf.peers {
-		go func(peerAddr string) {
+		peerAddr := peer
+		rf.mu.Lock()
+		if rf.stopped() {
+			rf.mu.Unlock()
+			return
+		}
+		rf.workers.Go(func() {
 			args := &rpc.RequestVoteRequest{
 				Term:         term,
 				CandidateId:  rf.id,
@@ -53,162 +95,184 @@ func (rf *Raft) StartElection() {
 				LastLogTerm:  lastLogTerm,
 			}
 
-			// Call new signature
+			started := time.Now()
 			reply, err := rf.sendRequestVote(peerAddr, args)
+			elapsed := time.Since(started)
+
+			rf.mu.Lock()
+			ps := rf.statsFor(peerAddr)
+			ps.votesRequested++
+			if rf.metrics != nil {
+				rf.metrics.RecordRequestVote(peerAddr, err == nil, elapsed.Seconds())
+			}
+			rf.mu.Unlock()
+
 			if err != nil {
 				rf.logf("RequestVote to %s failed: %v", peerAddr, err)
+				rf.markPeerUnreachable(peerAddr, err)
 				return
 			}
+			rf.markPeerReachable(peerAddr, elapsed)
 
 			rf.mu.Lock()
 			defer rf.mu.Unlock()
 
-			if rf.state != Candidate {
+			if rf.stopped() || rf.fault != nil {
 				return
 			}
 			if reply.Term > rf.currentTerm {
-				rf.currentTerm = reply.Term
-				rf.state = Follower
-				rf.votedFor = ""
-				// Persist state change
-				if err := rf.storage.SaveRaftState(rf.currentTerm, rf.votedFor); err != nil {
-					rf.logf("Failed to persist raft state: %v", err)
-				}
+				rf.becomeFollowerLocked(reply.Term, fmt.Sprintf("higher term %d seen in vote reply from %s", reply.Term, peerAddr))
 				return
 			}
-			if reply.VoteGranted {
-				votes[peerAddr] = true
-				rf.logf("Vote received from %s. Total: %d/%d", peerAddr, len(votes), len(rf.peers)+1)
-				if len(votes) >= votesNeeded {
-					rf.becomeLeader()
-				}
+			if rf.state != Candidate || rf.currentTerm != term {
+				return
 			}
-		}(peer)
+			if !reply.VoteGranted {
+				return
+			}
+
+			ps.votesGranted++
+			votes++
+			count := votes
+
+			rf.logf("Vote received from %s. Total: %d/%d", peerAddr, count, len(rf.peers)+1)
+			rf.emitLocked(EventVoteReceived, SeverityInfo,
+				fmt.Sprintf("Vote granted by %s (%d/%d)", peerAddr, count, votesNeeded),
+				map[string]any{"peer": peerAddr, "votes": count, "votesNeeded": votesNeeded})
+
+			if count >= votesNeeded {
+				rf.becomeLeaderLocked()
+			}
+		})
+		rf.mu.Unlock()
 	}
 }
 
-// becomeLeader transitions to Leader state.
-func (rf *Raft) becomeLeader() {
+// becomeLeaderLocked transitions to Leader state. Caller must hold rf.mu.
+func (rf *Raft) becomeLeaderLocked() {
 	if rf.state != Candidate {
 		return
 	}
-	rf.state = Leader
-	rf.leaderId = rf.id
-	rf.logf("Became Leader for term %d", rf.currentTerm)
 
-	// Reinitialize volatile state
-	// nextIndex should be absolute index (account for snapshot)
+	rf.setStateLocked(Leader, fmt.Sprintf("won election for term %d", rf.currentTerm))
+	rf.setLeaderLocked(rf.id, "won election")
+	rf.electionsWon++
+
+	if rf.metrics != nil && !rf.electionStart.IsZero() {
+		rf.metrics.RecordElectionDuration(time.Since(rf.electionStart).Seconds())
+	}
+
+	rf.logf("Became Leader for term %d", rf.currentTerm)
+	rf.emitLocked(EventElectionWon, SeveritySuccess,
+		fmt.Sprintf("Won election for term %d", rf.currentTerm),
+		map[string]any{"term": rf.currentTerm})
+
+	// Reinitialize volatile leader state. nextIndex is an absolute index, so it
+	// must account for entries already folded into a snapshot.
+	next := rf.lastIncludedIndex + int32(len(rf.log)) + 1
 	for _, peer := range rf.peers {
-		rf.nextIndex[peer] = rf.lastIncludedIndex + int32(len(rf.log)) + 1 // optimistic
+		rf.nextIndex[peer] = next
 		rf.matchIndex[peer] = 0
 	}
 
-	// Start heartbeat immediately
-	go rf.runHeartbeatLoop()
+	// Start the heartbeat loop for this term. The loop exits as soon as this
+	// node stops being the leader of this term, so repeated leadership never
+	// leaves duplicate goroutines behind.
+	if next-1 > rf.commitIndex {
+		if _, _, ok := rf.appendCommandLocked("NOOP"); !ok {
+			return
+		}
+	}
+	term := rf.currentTerm
+	rf.workers.Go(func() { rf.runHeartbeatLoop(term) })
 }
 
-// resetElectionTimer logic moved to end of file
-
-// sendRequestVote implements RPC client call.
+// sendRequestVote implements the RPC client call.
 func (rf *Raft) sendRequestVote(peerAddr string, args *rpc.RequestVoteRequest) (*rpc.RequestVoteResponse, error) {
+	if rf.dropOutbound(peerAddr) {
+		return nil, fmt.Errorf("link to %s is severed (chaos injection)", peerAddr)
+	}
+
 	rf.logf("Sending RequestVote to %s for term %d", peerAddr, args.Term)
 
 	conn, err := rf.getConn(peerAddr)
 	if err != nil {
 		return nil, err
 	}
-	// Connection is pooled, do not close.
-	// defer conn.Close()
+	// Connection is pooled; do not close.
 
 	client := rpc.NewRaftServiceClient(conn)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), rpcTimeout)
 	defer cancel()
 
 	return client.RequestVote(ctx, args)
 }
 
-// RequestVote handler
+// RequestVote is the inbound vote handler.
 func (rf *Raft) RequestVote(args *rpc.RequestVoteRequest, reply *rpc.RequestVoteResponse) {
 	rf.logf("RequestVote RECEIVED from=%s term=%d", args.CandidateId, args.Term)
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
 
+	if rf.stopped() || rf.fault != nil || args.CandidateId == "" {
+		return
+	}
 	if args.Term > rf.currentTerm {
-		rf.currentTerm = args.Term
-		rf.state = Follower
-		rf.votedFor = ""
-		// Persist state change
-		if err := rf.storage.SaveRaftState(rf.currentTerm, rf.votedFor); err != nil {
-			rf.logf("Failed to persist raft state: %v", err)
-		}
+		rf.becomeFollowerLocked(args.Term, fmt.Sprintf("higher term %d in RequestVote from %s", args.Term, args.CandidateId))
 	}
 
 	reply.Term = rf.currentTerm
 	reply.VoteGranted = false
 
-	if args.Term < rf.currentTerm {
+	if rf.fault != nil || args.Term < rf.currentTerm {
 		return
 	}
 
-	// Check if already voted
 	if (rf.votedFor == "" || rf.votedFor == args.CandidateId) && rf.isLogUpToDate(args.LastLogIndex, args.LastLogTerm) {
 		rf.votedFor = args.CandidateId
 		reply.VoteGranted = true
-		rf.state = Follower // reset to follower if we grant vote
+		rf.setStateLocked(Follower, "granted vote")
 		rf.lastHeartbeat = time.Now()
-		// Persist vote
+
 		if err := rf.storage.SaveRaftState(rf.currentTerm, rf.votedFor); err != nil {
-			rf.logf("Failed to persist raft state: %v", err)
+			reply.VoteGranted = false
+			rf.failLocked(err)
+			return
 		}
+
+		rf.emitLocked(EventVoteGranted, SeverityInfo,
+			fmt.Sprintf("Granted vote to %s for term %d", args.CandidateId, args.Term),
+			map[string]any{"candidate": args.CandidateId, "term": args.Term})
 	}
 }
 
+// isLogUpToDate implements the Raft up-to-date comparison. Caller holds rf.mu.
 func (rf *Raft) isLogUpToDate(cIndex, cTerm int32) bool {
-	var lastIndex, lastTerm int32
-	if len(rf.log) > 0 {
-		last := rf.log[len(rf.log)-1]
-		lastIndex = last.Index
-		lastTerm = last.Term
-	}
+	lastIndex, lastTerm := rf.lastLogInfoLocked()
 	if cTerm != lastTerm {
 		return cTerm > lastTerm
 	}
 	return cIndex >= lastIndex
 }
 
-// runElectionTimer is the main loop that checks if we should start an election.
+// runElectionTimer is the main loop that decides when to start an election.
 func (rf *Raft) runElectionTimer() {
 	rf.logf("Election timer started")
 	for {
 		timeout := electionTimeoutMin + time.Duration(rand.Int63n(int64(electionTimeoutMax-electionTimeoutMin)))
-		time.Sleep(timeout)
 
-		rf.mu.Lock()
-		if rf.state == Leader {
-			rf.mu.Unlock()
-			continue
+		select {
+		case <-rf.stopCh:
+			rf.logf("Election timer stopped")
+			return
+		case <-time.After(timeout):
 		}
 
-		// If we haven't heard from leader recently (implied by sleep finishing without being reset? No, sleep triggers anyway)
-		// Wait, simple sleep loop doesn't work well if we want to "reset" it on heartbeat.
-		// Better pattern: use a timestamp of last heartbeat.
-
-		if time.Since(rf.lastHeartbeat) > timeout {
-			rf.logf("Election timer expired. Starting election.") // Optional log
-			// StartElection in current code grabs lock. So we unlock before calling it.
-			rf.mu.Unlock()
-			rf.StartElection()
-			// Fix #1: Reset timer immediately to prevent tight loop
-			rf.resetElectionTimer()
-		} else {
-			rf.mu.Unlock()
-		}
+		rf.startElectionAfter(timeout)
 	}
 }
 
-// resetElectionTimer updates the last heartbeat time.
-func (rf *Raft) resetElectionTimer() {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	rf.lastHeartbeat = time.Now()
+// dropInboundAll reports whether the node is fully isolated by chaos injection.
+func (rf *Raft) dropInboundAll() bool {
+	return rf.chaos != nil && rf.chaos.Paused()
 }

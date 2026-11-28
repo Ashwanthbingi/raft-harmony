@@ -1,0 +1,23 @@
+# Grafana dashboard provisioning.
+#
+# docker-compose-monitoring.yml mounts this directory at
+# /etc/grafana/provisioning/dashboards, which previously did not exist in the
+# repository at all: Docker created an empty directory for it and Grafana came
+# up with the Prometheus datasource but no dashboards.
+apiVersion: 1
+
+providers:
+  - name: 'raft'
+    orgId: 1
+    folder: 'Raft'
+    type: file
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    allowUiUpdates: true
+    options:
+      # Deliberately NOT /etc/grafana/provisioning/dashboards: Grafana scans
+      # the search path for dashboard JSON and would try to parse this provider
+      # file as a dashboard, logging an error on every sweep. The JSON files are
+      # mounted individually into /etc/grafana/dashboards instead.
+      path: /etc/grafana/dashboards
+      foldersFromFilesStructure: false

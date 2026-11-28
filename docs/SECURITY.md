@@ -1,0 +1,15 @@
+# Security and reliability boundaries
+
+Trusted local demo, **not** a multi-tenant or internet-facing database. HTTP and gRPC have no authentication, encryption, or Byzantine peer protection. Docker publishes HTTP/monitoring on IPv4 loopback and keeps consensus ports internal. Restrict membership of the Docker network and OS users. CORS admits browser requests only from loopback HTTP(S) origins; CORS is not authentication, and non-browser clients can omit Origin. An untrusted local process, proxy or DNS rebinding attack is outside the trusted-client model. Do not expose this stack via port forwarding.
+
+Frontend and backend run non-root in production images. Each voter has an independent mode-0600 bbolt DB. Set `GRAFANA_PASSWORD` before initializing a new Grafana volume. The local default remains `admin/admin`. The KV explorer, raw log, snapshots, recent operations and metrics are intentionally inspectable: never use real secrets in a demo. Read operations can persist no-ops; workloads and event subscriptions are not globally rate-limited.
+
+The HTTP layer limits request bodies, header size/time, supported methods, key length and write waiting. The read-barrier algorithm does not rely on clocks. Failures can leave an unknown write outcome; there is no exactly-once client session. Snapshots have a bounded unary RPC; the live KV map and total disk usage are not quota limited. Back up databases offline; do not remove a volume, change voters, or start a second writer to recover from an error. Chaos defaults off; `/add-peer` and `/remove-peer` are intentionally unavailable.
+
+Before exposure outside loopback: authenticate both clients and peers, add authorization for all admin/data-inspection endpoints, resource quotas, durable request IDs, verified backup/restore drills, and a supported dependency update cadence. Install signed/pinned tooling in CI and scan both images and language dependencies. A successful build is not a dependency security audit.
+
+## Dependency checks — 26 November 2026
+
+`npm audit --json --package-lock-only` reported 24 findings on the previous lockfile (7 critical, 9 high, 8 moderate; 14 when omitting dev dependencies) and zero on the updated lockfile. The clean lockfile was installed and tested without rewriting the developer's tracked `node_modules`. This audit does not certify the historical Bun lock.
+
+`govulncheck` v1.1.4 against `./cmd/... ./raft ./kv ./rpc ./metrics` reported 19 reachable findings on the original Go 1.26.5 toolchain/module combination. The final build uses Go 1.26.11, gRPC 1.83.2 and x/net 0.62.0. The intermediate scan still found a reachable gRPC advisory and then two module-only x/net advisories; after patching both, the final Windows and Linux/amd64 service-source scans both exited 0 (`No vulnerabilities found.`). Results are specific to the scanned packages, platform and advisory data at the time. No OS/container image vulnerability scan or external penetration test was completed. Do not interpret clean language-level scans as permission to expose an unauthenticated cluster.

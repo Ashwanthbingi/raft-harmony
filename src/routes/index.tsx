@@ -1,17 +1,26 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { motion } from "framer-motion";
-import { Activity, GitBranch, Layers, ShieldCheck, Zap, Network, Cpu, ArrowRight } from "lucide-react";
+import { Activity, GitBranch, Layers, ShieldCheck, Zap, Network, ArrowRight } from "lucide-react";
 import { SiteNav } from "@/components/site-nav";
 import { ClusterViz } from "@/components/cluster-viz";
+import { useClusterContext } from "@/components/cluster-provider";
+import { UNKNOWN, fmtMs, fmtNum } from "@/components/telemetry";
 import { Link } from "@tanstack/react-router";
 
 export const Route = createFileRoute("/")({
   head: () => ({
     meta: [
       { title: "Raftline — Distributed Key-Value Store" },
-      { name: "description", content: "A fault-tolerant distributed key-value store built on the Raft consensus algorithm. Designed with precision." },
+      {
+        name: "description",
+        content:
+          "A fault-tolerant distributed key-value store built on the Raft consensus algorithm. Designed with precision.",
+      },
       { property: "og:title", content: "Raftline — Distributed Key-Value Store" },
-      { property: "og:description", content: "Consensus, replication, and observability — engineered with clarity." },
+      {
+        property: "og:description",
+        content: "Consensus, replication, and observability — engineered with clarity.",
+      },
     ],
   }),
   component: Landing,
@@ -23,7 +32,12 @@ const container = {
 };
 const item = {
   hidden: { opacity: 0, y: 16, filter: "blur(8px)" },
-  show: { opacity: 1, y: 0, filter: "blur(0px)", transition: { type: "spring" as const, stiffness: 120, damping: 20 } },
+  show: {
+    opacity: 1,
+    y: 0,
+    filter: "blur(0px)",
+    transition: { type: "spring" as const, stiffness: 120, damping: 20 },
+  },
 };
 
 function Landing() {
@@ -38,15 +52,21 @@ function Landing() {
       {/* Hero */}
       <section className="relative mx-auto flex min-h-screen max-w-7xl flex-col items-center justify-center px-6 pt-32">
         <motion.div variants={container} initial="hidden" animate="show" className="text-center">
-          <motion.div variants={item} className="mx-auto mb-6 inline-flex items-center gap-2 rounded-full border border-border bg-surface-elevated/60 px-3 py-1 text-[12px] text-muted-foreground backdrop-blur">
-            <span className="h-1.5 w-1.5 rounded-full bg-success breathe" />
-            Cluster healthy · 5 nodes · Term 42
+          <motion.div variants={item}>
+            <LiveBadge />
           </motion.div>
-          <motion.h1 variants={item} className="text-display mx-auto max-w-4xl text-5xl font-semibold leading-[1.05] tracking-tight text-foreground sm:text-6xl md:text-7xl">
+          <motion.h1
+            variants={item}
+            className="text-display mx-auto max-w-4xl text-5xl font-semibold leading-[1.05] tracking-tight text-foreground sm:text-6xl md:text-7xl"
+          >
             Consensus, quietly perfected.
           </motion.h1>
-          <motion.p variants={item} className="mx-auto mt-5 max-w-xl text-[17px] leading-relaxed text-muted-foreground">
-            A distributed, fault-tolerant key-value store built on Raft. Elegant observability for engineers who care about the details.
+          <motion.p
+            variants={item}
+            className="mx-auto mt-5 max-w-xl text-[17px] leading-relaxed text-muted-foreground"
+          >
+            A distributed, fault-tolerant key-value store built on Raft. Elegant observability for
+            engineers who care about the details.
           </motion.p>
           <motion.div variants={item} className="mt-8 flex items-center justify-center gap-3">
             <Link
@@ -80,16 +100,7 @@ function Landing() {
           transition={{ delay: 1.2, duration: 0.6 }}
           className="mt-10 grid w-full max-w-3xl grid-cols-3 gap-4 text-center"
         >
-          {[
-            ["99.999%", "Availability"],
-            ["4.2ms", "Commit latency"],
-            ["1.8M", "Ops / min"],
-          ].map(([v, l]) => (
-            <div key={l} className="card-elevated px-4 py-4">
-              <div className="text-display text-2xl font-semibold tracking-tight">{v}</div>
-              <div className="mt-0.5 text-[12px] text-muted-foreground">{l}</div>
-            </div>
-          ))}
+          <HeroStats />
         </motion.div>
       </section>
 
@@ -106,19 +117,21 @@ function Landing() {
       <section className="relative mx-auto max-w-7xl px-6 pb-32">
         <div className="card-elevated grid gap-10 overflow-hidden p-10 md:grid-cols-2 md:p-14">
           <div>
-            <div className="text-[12px] font-medium uppercase tracking-[0.14em] text-primary">Consensus Flow</div>
+            <div className="text-[12px] font-medium uppercase tracking-[0.14em] text-primary">
+              Consensus Flow
+            </div>
             <h3 className="text-display mt-3 text-3xl font-semibold tracking-tight md:text-4xl">
               Leader election, made observable.
             </h3>
             <p className="mt-4 max-w-md text-[15px] leading-relaxed text-muted-foreground">
-              Watch votes propagate, terms advance, and log entries replicate in real time. Every state
-              transition is animated so operators build intuition, not anxiety.
+              Watch votes propagate, terms advance, and log entries replicate in real time. Every
+              state transition is animated so operators build intuition, not anxiety.
             </p>
             <ul className="mt-6 space-y-3 text-[14px]">
               {[
                 "Strong leader with continuous heartbeats",
                 "Log replication with quorum acknowledgement",
-                "Automatic failover in under 200ms",
+                "Automatic failover within one election timeout",
                 "Split-brain prevention via majority quorum",
               ].map((t) => (
                 <li key={t} className="flex items-start gap-2.5 text-foreground/85">
@@ -138,9 +151,12 @@ function Landing() {
         <div className="mx-auto flex max-w-7xl items-center justify-between px-6 py-8 text-[12.5px] text-muted-foreground">
           <div>© 2026 Raftline Systems</div>
           <div className="flex gap-6">
-            <a className="hover:text-foreground" href="#">Docs</a>
-            <a className="hover:text-foreground" href="#">Changelog</a>
-            <a className="hover:text-foreground" href="#">Status</a>
+            <Link className="hover:text-foreground" to="/dashboard">
+              Console
+            </Link>
+            <Link className="hover:text-foreground" to="/operations">
+              Operations
+            </Link>
           </div>
         </div>
       </footer>
@@ -148,25 +164,127 @@ function Landing() {
   );
 }
 
+/**
+ * The hero badge. It used to read "Cluster healthy · 5 nodes · Term 42" no
+ * matter what — including with no backend running at all. It now reports the
+ * live probe, and says so plainly when nothing answers.
+ */
+function LiveBadge() {
+  const { summary } = useClusterContext();
+
+  const dot =
+    summary.condition === "connected"
+      ? "bg-success breathe"
+      : summary.condition === "degraded"
+        ? "bg-warning"
+        : summary.condition === "unavailable"
+          ? "bg-destructive"
+          : "bg-muted-foreground animate-pulse";
+
+  const text =
+    summary.condition === "loading"
+      ? "Contacting cluster…"
+      : summary.condition === "unavailable"
+        ? `No nodes responding · ${summary.configured} configured`
+        : `${summary.reachable}/${summary.configured} nodes · ${
+            summary.leader ? `${summary.leader.id} leading` : "no leader"
+          } · term ${summary.term ?? UNKNOWN}`;
+
+  return (
+    <div
+      title={summary.detail}
+      className="mx-auto mb-6 inline-flex items-center gap-2 rounded-full border border-border bg-surface-elevated/60 px-3 py-1 text-[12px] text-muted-foreground backdrop-blur"
+    >
+      <span className={`h-1.5 w-1.5 rounded-full ${dot}`} />
+      {text}
+    </div>
+  );
+}
+
+/**
+ * Hero figures. Previously "99.999% Availability / 4.2ms Commit latency / 1.8M
+ * Ops per min" — none measured, and unmeasurable from a browser in the case of
+ * availability. These three are read straight off the leader.
+ */
+function HeroStats() {
+  const { summary, leader } = useClusterContext();
+  const kv = leader?.status === "online" ? leader.snapshot.kv : null;
+
+  const stats: Array<[string, string]> = [
+    [`${summary.reachable}/${summary.configured}`, "Nodes reachable"],
+    [fmtMs(kv && kv.writeSamples > 0 ? kv.avgWriteLatencyMs : null), "Mean commit latency"],
+    [fmtNum(summary.committedIndex), "Committed entries"],
+  ];
+
+  return (
+    <>
+      {stats.map(([v, l]) => (
+        <div key={l} className="card-elevated px-4 py-4">
+          <div className="text-display text-2xl font-semibold tracking-tight tabular-nums">{v}</div>
+          <div className="mt-0.5 text-[12px] text-muted-foreground">{l}</div>
+        </div>
+      ))}
+    </>
+  );
+}
+
 function SectionHeader({ eyebrow, title }: { eyebrow: string; title: string }) {
   return (
     <div className="max-w-2xl">
-      <div className="text-[12px] font-medium uppercase tracking-[0.14em] text-primary">{eyebrow}</div>
-      <h2 className="text-display mt-3 text-4xl font-semibold tracking-tight md:text-5xl">{title}</h2>
+      <div className="text-[12px] font-medium uppercase tracking-[0.14em] text-primary">
+        {eyebrow}
+      </div>
+      <h2 className="text-display mt-3 text-4xl font-semibold tracking-tight md:text-5xl">
+        {title}
+      </h2>
     </div>
   );
 }
 
 const features = [
-  { icon: ShieldCheck, title: "Fault Tolerance", desc: "Survives node failures and network partitions with automatic recovery." },
-  { icon: GitBranch, title: "Raft Consensus", desc: "Strong consistency guarantees with a formally verified protocol." },
-  { icon: Zap, title: "Low Latency", desc: "Single-digit millisecond commits within a datacenter." },
-  { icon: Network, title: "Replication", desc: "Log-based replication with quorum acknowledgement." },
-  { icon: Activity, title: "Observability", desc: "First-class metrics, tracing, and live topology view." },
-  { icon: Layers, title: "Snapshotting", desc: "Compact state snapshots for fast recovery and restart." },
+  {
+    icon: ShieldCheck,
+    title: "Fault Tolerance",
+    desc: "In a three-voter cluster, two connected voters can continue committing.",
+  },
+  {
+    icon: GitBranch,
+    title: "Raft Consensus",
+    desc: "Leader election, log replication and safety rules implemented from the Raft paper.",
+  },
+  {
+    icon: Zap,
+    title: "Low Latency",
+    desc: "Commits return once a majority has the entry and the leader has applied it.",
+  },
+  {
+    icon: Network,
+    title: "Replication",
+    desc: "Log-based replication with quorum acknowledgement.",
+  },
+  {
+    icon: Activity,
+    title: "Observability",
+    desc: "Per-node metrics, consensus events and a live topology view.",
+  },
+  {
+    icon: Layers,
+    title: "Snapshotting",
+    desc: "Persisted snapshots restore state and help lagging voters catch up.",
+  },
 ];
 
-function FeatureCard({ icon: Icon, title, desc, delay }: { icon: typeof Activity; title: string; desc: string; delay: number }) {
+function FeatureCard({
+  icon: Icon,
+  title,
+  desc,
+  delay,
+}: {
+  icon: typeof Activity;
+  title: string;
+  desc: string;
+  delay: number;
+}) {
   return (
     <motion.div
       initial={{ opacity: 0, y: 20 }}
@@ -184,6 +302,3 @@ function FeatureCard({ icon: Icon, title, desc, delay }: { icon: typeof Activity
     </motion.div>
   );
 }
-
-// unused import guard
-void Cpu;

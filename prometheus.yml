@@ -3,7 +3,7 @@ global:
   evaluation_interval: 15s
   external_labels:
     cluster: 'raft-kv'
-    environment: 'production'
+    environment: 'local-demo'
 
 alerting:
   alertmanagers:
@@ -24,7 +24,7 @@ scrape_configs:
       - targets: ['node1:8000', 'node2:8000', 'node3:8000']
         labels:
           cluster: 'raft-kv'
-          env: 'production'
+          env: 'local-demo'
     relabel_configs:
       - source_labels: [__address__]
         target_label: instance

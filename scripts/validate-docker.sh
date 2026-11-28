@@ -1,108 +1,160 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# Validates the Docker configuration before deployment.
+#
+# The previous version could never report success:
+#   * `docker-compose config -f FILE` puts -f after the subcommand, where it is
+#     not a valid flag; the first check always failed and the script exited 1
+#   * `docker build --dry-run` is not a Docker or buildx flag, so both arms of
+#     each Dockerfile check always failed and the "validated" message was
+#     unreachable
+#   * docker-compose-monitoring.yml and Dockerfile.frontend were never checked
+#   * the port check omitted 8080 (frontend), 9090 and 3001 (monitoring)
+#
+set -uo pipefail
 
-# Docker Build Validation Script
-# Validates Dockerfiles and docker-compose syntax before deployment
+cd "$(dirname "$0")/.."
 
-set -e
+GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
+failures=0
 
-echo "=== Raft KV Store Docker Build Validation ==="
-echo ""
+pass() { echo -e "${GREEN}PASS${NC} $1"; }
+warn() { echo -e "${YELLOW}WARN${NC} $1"; }
+fail() { echo -e "${RED}FAIL${NC} $1"; failures=$((failures + 1)); }
 
-# Color codes
-GREEN='\033[0;32m'
-RED='\033[0;31m'
-YELLOW='\033[1;33m'
-NC='\033[0m' # No Color
+echo "=== Raft KV Store Docker validation ==="
+echo
 
-# Check if Docker is installed
-if ! command -v docker &> /dev/null; then
-    echo -e "${RED}Error: Docker not installed${NC}"
-    exit 1
+# --- Docker present -------------------------------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  fail "docker is not installed or not on PATH"
+  exit 1
 fi
+pass "docker present ($(docker --version))"
 
-echo -e "${YELLOW}Docker version:${NC}"
-docker --version
-echo ""
-
-# Validate Dockerfile syntax (requires docker buildx)
-echo -e "${YELLOW}Validating Dockerfile syntax...${NC}"
-if docker build --dry-run -t raft-kv:validate . 2>/dev/null || docker buildx build --dry-run -t raft-kv:validate . 2>/dev/null; then
-    echo -e "${GREEN}✓ Dockerfile syntax valid${NC}"
+# Compose v2 is a docker subcommand; v1 is a separate binary. Support both.
+if docker compose version >/dev/null 2>&1; then
+  COMPOSE=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then
+  COMPOSE=(docker-compose)
 else
-    echo -e "${YELLOW}⚠ Dockerfile validation skipped (buildx not available, but syntax looks OK)${NC}"
+  fail "neither 'docker compose' nor 'docker-compose' is available"
+  exit 1
 fi
+pass "compose present (${COMPOSE[*]})"
+echo
 
-# Validate Dockerfile.dev syntax
-echo -e "${YELLOW}Validating Dockerfile.dev syntax...${NC}"
-if docker build --dry-run -f Dockerfile.dev -t raft-kv:dev-validate . 2>/dev/null || docker buildx build --dry-run -f Dockerfile.dev -t raft-kv:dev-validate . 2>/dev/null; then
-    echo -e "${GREEN}✓ Dockerfile.dev syntax valid${NC}"
-else
-    echo -e "${YELLOW}⚠ Dockerfile.dev validation skipped (buildx not available, but syntax looks OK)${NC}"
-fi
-
-# Validate docker-compose syntax
-echo -e "${YELLOW}Validating docker-compose.yml syntax...${NC}"
-if docker-compose config -f docker-compose.yml > /dev/null 2>&1; then
-    echo -e "${GREEN}✓ docker-compose.yml syntax valid${NC}"
-else
-    echo -e "${RED}✗ docker-compose.yml syntax invalid${NC}"
-    docker-compose config -f docker-compose.yml
-    exit 1
-fi
-
-# Validate docker-compose.dev.yml syntax
-echo -e "${YELLOW}Validating docker-compose.dev.yml syntax...${NC}"
-if docker-compose config -f docker-compose.dev.yml > /dev/null 2>&1; then
-    echo -e "${GREEN}✓ docker-compose.dev.yml syntax valid${NC}"
-else
-    echo -e "${RED}✗ docker-compose.dev.yml syntax invalid${NC}"
-    docker-compose config -f docker-compose.dev.yml
-    exit 1
-fi
-
-# Check required ports are available
-echo ""
-echo -e "${YELLOW}Checking port availability...${NC}"
-
-check_port() {
-    local port=$1
-    if lsof -Pi :$port -sTCP:LISTEN -t >/dev/null 2>&1 ; then
-        echo -e "${RED}✗ Port $port is already in use${NC}"
-        return 1
-    else
-        echo -e "${GREEN}✓ Port $port is available${NC}"
-        return 0
-    fi
+# --- Compose files parse and resolve --------------------------------------
+# -f belongs before the subcommand. `config -q` parses, interpolates and
+# validates without printing the merged document.
+check_compose() {
+  local label="$1"; shift
+  local diagnostic
+  if diagnostic=$("${COMPOSE[@]}" "$@" config -q 2>&1); then
+    pass "$label parses"
+  else
+    fail "$label does not parse"
+    printf '      %s\n' "$diagnostic"
+  fi
 }
 
-# Check ports if lsof is available
-if command -v lsof &> /dev/null; then
-    check_port 8001 || exit 1
-    check_port 8002 || exit 1
-    check_port 8003 || exit 1
-    check_port 9001 || exit 1
-    check_port 9002 || exit 1
-    check_port 9003 || exit 1
+check_compose "docker-compose.yml"                    -f docker-compose.yml
+check_compose "docker-compose.dev.yml"                -f docker-compose.dev.yml
+# The monitoring file is an overlay: it references the node services and the
+# raft-network defined in the base file, so it only resolves in combination.
+check_compose "monitoring overlay (base + monitoring)" -f docker-compose.yml -f docker-compose-monitoring.yml
+echo
+
+# --- Dockerfiles exist and reference a buildable package ------------------
+for f in Dockerfile Dockerfile.dev Dockerfile.frontend; do
+  if [[ -f "$f" ]]; then
+    pass "$f present"
+  else
+    fail "$f missing"
+  fi
+done
+
+# cmd/node contains api.go as well as main.go, so building the single file
+# fails with "undefined: newAPI". Catch a regression to that form.
+#
+# Two earlier mistakes in this check:
+#   * it matched comment lines, and Dockerfile's own comment explains the trap
+#     by quoting the bad command - so it failed against a correct Dockerfile
+#   * it required a literal "go build"/"go run", which never matches
+#     Dockerfile.dev's exec form: ENTRYPOINT ["go", "run", "./cmd/node"]
+# Matching the path itself on any non-comment line covers both forms; no
+# legitimate Dockerfile line names that file.
+if grep -vhE '^[[:space:]]*#' Dockerfile Dockerfile.dev 2>/dev/null |
+   grep -qF 'cmd/node/main.go'; then
+  fail "a Dockerfile builds cmd/node/main.go; build the package (./cmd/node) instead"
 else
-    echo -e "${YELLOW}⚠ lsof not available, skipping port checks${NC}"
+  pass "Dockerfiles build the ./cmd/node package, not a single file"
 fi
 
-# Check disk space
-echo ""
-echo -e "${YELLOW}Checking disk space...${NC}"
-if command -v df &> /dev/null; then
-    space=$(df . | tail -1 | awk '{print $4}')
-    if [ "$space" -gt 2097152 ]; then # 2GB
-        echo -e "${GREEN}✓ Sufficient disk space: ${space}K available${NC}"
+# The image sets ENTRYPOINT, so a compose `command:` must not repeat the
+# binary: Go stops parsing flags at the first non-flag argument.
+if grep -qE '^\s*-\s*\./raft-node\s*$' docker-compose.yml docker-compose.dev.yml 2>/dev/null; then
+  fail "a compose command: repeats ./raft-node on top of the image ENTRYPOINT; every flag after it is ignored"
+else
+  pass "compose command: lists contain flags only"
+fi
+echo
+
+# --- Host ports free ------------------------------------------------------
+# 8001-8003 node HTTP, 9001-9003 node Raft, 8080 dashboard,
+# 9090 Prometheus, 3001 Grafana.
+#
+# Pick a probe once. Git Bash on Windows has neither lsof nor ss, which made
+# this whole section emit a single WARN and skip every port. Windows netstat is
+# reachable from Git Bash and prints "LISTENING" (Linux netstat prints "LISTEN",
+# so it is only trusted on Windows shells).
+PORT_PROBE=none
+if command -v lsof >/dev/null 2>&1; then
+  PORT_PROBE=lsof
+elif command -v ss >/dev/null 2>&1; then
+  PORT_PROBE=ss
+elif command -v netstat >/dev/null 2>&1 &&
+     [[ "${OSTYPE:-}" == msys* || "${OSTYPE:-}" == cygwin* || "${OSTYPE:-}" == win32* ]]; then
+  PORT_PROBE=netstat
+fi
+
+port_in_use() {
+  case "$PORT_PROBE" in
+    lsof) lsof -i ":$1" -sTCP:LISTEN -t >/dev/null 2>&1 ;;
+    ss)   ss -ltn "sport = :$1" 2>/dev/null | grep -q LISTEN ;;
+    # "  TCP    0.0.0.0:8001    0.0.0.0:0    LISTENING    1234"
+    netstat) netstat -ano 2>/dev/null |
+               grep -qE "[:.]$1[[:space:]]+[^[:space:]]+[[:space:]]+LISTENING" ;;
+    *) return 2 ;;
+  esac
+}
+
+if [[ "$PORT_PROBE" == none ]]; then
+  warn "cannot check host ports (no lsof, ss or Windows netstat) - if 'compose up' fails to bind, free 8001-8003, 9001-9003, 8080, 9090, 3001"
+else
+  for port in 8001 8002 8003 9001 9002 9003 8080 9090 3001; do
+    if port_in_use "$port"; then
+      warn "port $port is in use (possibly by the running stack); configuration is still valid"
     else
-        echo -e "${YELLOW}⚠ Low disk space: ${space}K available (recommended: >2GB)${NC}"
+      pass "port $port free"
     fi
-else
-    echo -e "${YELLOW}⚠ df not available, skipping disk check${NC}"
+  done
 fi
+echo
 
-echo ""
-echo -e "${GREEN}=== All validations passed! ===${NC}"
-echo ""
-echo "Ready to build and deploy. Run:"
-echo "  docker-compose up -d"
+# --- Referenced mount sources exist ---------------------------------------
+for f in prometheus.yml prometheus-rules.yml grafana-datasources.yml \
+         grafana-dashboards/dashboards.yml grafana-dashboards/raft-replication.json; do
+  if [[ -f "$f" ]]; then
+    pass "$f present"
+  else
+    fail "$f is mounted by a compose file but does not exist"
+  fi
+done
+echo
+
+if (( failures > 0 )); then
+  echo -e "${RED}${failures} check(s) failed.${NC}"
+  exit 1
+fi
+echo -e "${GREEN}All checks passed.${NC}"

@@ -1,55 +1,44 @@
-import { useState, useEffect } from "react";
 import { motion } from "framer-motion";
-import { RefreshCw, AlertCircle, CheckCircle2, Circle } from "lucide-react";
-import { raftAPI, ClusterStatus } from "@/lib/api";
+import { AlertCircle, CheckCircle2, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { useClusterContext } from "@/components/cluster-provider";
+import {
+  CardHeader,
+  ConditionBadge,
+  Field,
+  fmtAgo,
+  fmtDuration,
+  fmtNum,
+  RolePill,
+  UNKNOWN,
+} from "@/components/telemetry";
+import type { NodeProbe } from "@/lib/api";
+
+/**
+ * Per-node cluster status.
+ *
+ * Rewritten to read from the shared cluster probe. The previous version polled
+ * on its own 3s timer, defaulted every node to up via `(node as any).isUp ?? true`,
+ * and printed a hardcoded "Healthy" in the summary regardless of what the
+ * backend said — so a fully dead cluster rendered as three healthy nodes.
+ */
+
+function useTick(ms: number) {
+  const [, setN] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => setN((n) => n + 1), ms);
+    return () => clearInterval(t);
+  }, [ms]);
+}
 
 export function ClusterStatusView() {
-  const [status, setStatus] = useState<ClusterStatus | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [lastUpdated, setLastUpdated] = useState<number>(0);
+  const { probe, summary, isLoading, isRefreshing, refresh, nodes } = useClusterContext();
 
-  const fetchStatus = async () => {
-    setLoading(true);
-    const clusterStatus = await raftAPI.getClusterStatus();
-    setStatus(clusterStatus);
-    setLastUpdated(Date.now());
-    setLoading(false);
-  };
+  // Only to keep the "Xs ago" label moving between polls.
+  useTick(1000);
 
-  useEffect(() => {
-    fetchStatus();
-    // Poll for status updates every 3 seconds
-    const interval = setInterval(fetchStatus, 3000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const getStateColor = (state: string) => {
-    switch (state) {
-      case "Leader":
-        return "bg-primary";
-      case "Follower":
-        return "bg-chart-3";
-      case "Candidate":
-        return "bg-warning";
-      default:
-        return "bg-muted-foreground";
-    }
-  };
-
-  const getStateIcon = (state: string) => {
-    switch (state) {
-      case "Leader":
-        return "👑";
-      case "Follower":
-        return "📍";
-      case "Candidate":
-        return "⏱️";
-      default:
-        return "❓";
-    }
-  };
-
-  if (!status) {
+  if (isLoading && !probe) {
     return (
       <div className="card-elevated p-6 animate-pulse">
         <div className="h-6 bg-accent rounded w-32 mb-4" />
@@ -62,6 +51,9 @@ export function ClusterStatusView() {
     );
   }
 
+  const list = [...(probe?.nodes ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const age = probe ? Math.max(0, Math.round((Date.now() - probe.at) / 1000)) : null;
+
   return (
     <motion.div
       initial={{ opacity: 0, y: 10 }}
@@ -69,113 +61,161 @@ export function ClusterStatusView() {
       transition={{ type: "spring", stiffness: 120, damping: 20 }}
       className="card-elevated overflow-hidden"
     >
-      <div className="border-b border-border p-5 flex items-center justify-between">
-        <div>
-          <div className="text-display text-[15px] font-semibold tracking-tight">Cluster Status</div>
-          <div className="mt-0.5 text-[12px] text-muted-foreground">
-            {status.nodes.length} nodes • Last updated {Math.round((Date.now() - lastUpdated) / 1000)}s ago
-          </div>
+      <CardHeader
+        title="Cluster Status"
+        subtitle={
+          probe
+            ? `${summary.reachable}/${summary.configured} nodes responding • polled ${age}s ago`
+            : `${nodes.length} nodes configured • no response yet`
+        }
+        right={
+          <button
+            onClick={refresh}
+            disabled={isRefreshing}
+            className="p-2 rounded-lg hover:bg-accent transition-colors disabled:opacity-50"
+            title="Re-poll every node now"
+          >
+            <RefreshCw className={`h-4 w-4 ${isRefreshing ? "animate-spin" : ""}`} />
+          </button>
+        }
+      />
+
+      {list.length === 0 && (
+        <div className="p-6 text-[13px] text-muted-foreground">
+          No nodes are configured. Set RAFT_NODES to a comma-separated list of
+          <code className="mx-1 font-mono text-[12px]">id=http://host:port</code> pairs.
         </div>
-        <button
-          onClick={fetchStatus}
-          disabled={loading}
-          className="p-2 rounded-lg hover:bg-accent transition-colors disabled:opacity-50"
-          title="Refresh cluster status"
-        >
-          <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
-        </button>
-      </div>
+      )}
 
       <div className="divide-y divide-border">
-        {status.nodes.map((node, i) => {
-          const isLeader = node.isLeader;
-          const isUp = (node as any).isUp ?? true; // Derived from API health check when available
-
-          return (
-            <motion.div
-              key={node.id}
-              initial={{ opacity: 0, x: -8 }}
-              animate={{ opacity: 1, x: 0 }}
-              transition={{ delay: i * 0.05 }}
-              className="p-4 hover:bg-accent/40 transition-colors"
-            >
-              <div className="flex items-center justify-between gap-4">
-                <div className="flex items-center gap-3 min-w-0">
-                  <div className={`h-8 w-8 rounded-lg ${getStateColor(node.state)} flex items-center justify-center text-lg shrink-0`}>
-                    {getStateIcon(node.state)}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-foreground truncate">{node.id}</div>
-                    <div className="text-[11px] text-muted-foreground truncate">
-                      {node.address}:{node.httpPort}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-4 flex-shrink-0">
-                  <div className="text-right">
-                    <div className="flex items-center gap-2">
-                      {isUp ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                      ) : (
-                        <AlertCircle className="h-3.5 w-3.5 text-destructive" />
-                      )}
-                      <span className="text-[12px] font-mono tabular-nums">Term {node.term}</span>
-                    </div>
-                    <div className="text-[11px] text-muted-foreground mt-1">
-                      {node.state}
-                      {isLeader && " • Leader"}
-                    </div>
-                  </div>
-
-                  {isLeader && (
-                    <motion.div
-                      animate={{ scale: [1, 1.1, 1] }}
-                      transition={{ duration: 2, repeat: Infinity }}
-                      className="text-[20px]"
-                      title="Current Leader"
-                    >
-                      ⭐
-                    </motion.div>
-                  )}
-                </div>
-              </div>
-
-              {/* Status bar */}
-              <div className="mt-3 flex gap-1">
-                {[0, 1, 2, 3, 4].map((i) => (
-                  <motion.div
-                    key={i}
-                    animate={{ height: [4, 8, 4] }}
-                    transition={{ duration: 0.6, delay: i * 0.1, repeat: Infinity }}
-                    className={`flex-1 rounded-full ${isUp ? "bg-success" : "bg-destructive"} opacity-60`}
-                  />
-                ))}
-              </div>
-            </motion.div>
-          );
-        })}
+        {list.map((node, i) => (
+          <NodeRow key={node.id} node={node} index={i} />
+        ))}
       </div>
 
-      {/* Summary section */}
       <div className="bg-surface p-4 border-t border-border">
         <div className="grid grid-cols-3 gap-4">
           <div>
-            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">Total Nodes</div>
-            <div className="text-[18px] font-semibold mt-1">{status.nodes.length}</div>
+            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">
+              Nodes up
+            </div>
+            <div className="text-[18px] font-semibold mt-1 tabular-nums">
+              {summary.reachable}
+              <span className="text-[13px] text-muted-foreground">/{summary.configured}</span>
+            </div>
           </div>
           <div>
-            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">Leader</div>
-            <div className="text-[18px] font-semibold mt-1 truncate">{status.leader?.id || "—"}</div>
+            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">
+              Leader
+            </div>
+            <div className="text-[18px] font-semibold mt-1 truncate" title={summary.detail}>
+              {summary.leader?.id ?? UNKNOWN}
+            </div>
           </div>
           <div>
-            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">Health</div>
-            <div className="flex items-center gap-2 mt-1">
-              <span className="h-2 w-2 rounded-full bg-success animate-pulse" />
-              <span className="text-[13px] font-medium">Healthy</span>
+            <div className="text-[11px] text-muted-foreground font-medium uppercase tracking-wider">
+              Condition
+            </div>
+            <div className="mt-2" title={summary.detail}>
+              <ConditionBadge condition={summary.condition} />
             </div>
           </div>
         </div>
+      </div>
+    </motion.div>
+  );
+}
+
+function NodeRow({ node, index }: { node: NodeProbe; index: number }) {
+  const online = node.status === "online";
+  const raft = online ? node.snapshot.raft : null;
+  const health = online ? node.snapshot.health : null;
+
+  const stateColor =
+    !online || health?.status === "unavailable"
+      ? "bg-muted-foreground"
+      : raft?.state === "Leader"
+        ? "bg-primary"
+        : raft?.state === "Candidate"
+          ? "bg-warning"
+          : "bg-chart-3";
+
+  const icon = !online
+    ? "⚠️"
+    : health?.status === "unavailable"
+      ? "⏸️"
+      : raft?.state === "Leader"
+        ? "👑"
+        : raft?.state === "Candidate"
+          ? "⏱️"
+          : "📍";
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, x: -8 }}
+      animate={{ opacity: 1, x: 0 }}
+      transition={{ delay: index * 0.05 }}
+      className="p-4 hover:bg-accent/40 transition-colors"
+    >
+      <div className="flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0">
+          <div
+            className={`h-8 w-8 rounded-lg ${stateColor} flex items-center justify-center text-lg shrink-0`}
+          >
+            {icon}
+          </div>
+          <div className="min-w-0">
+            <div className="text-[13px] font-medium text-foreground truncate">{node.id}</div>
+            <div className="text-[11px] text-muted-foreground truncate" title={node.baseUrl}>
+              {node.baseUrl.replace(/^https?:\/\//, "")}
+              {raft && ` · raft ${raft.raftAddr}`}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-4 flex-shrink-0">
+          <div className="text-right">
+            <div className="flex items-center justify-end gap-2">
+              {online && health?.status === "healthy" ? (
+                <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+              ) : (
+                <AlertCircle
+                  className={`h-3.5 w-3.5 ${online ? "text-warning" : "text-destructive"}`}
+                />
+              )}
+              <span className="text-[12px] font-mono tabular-nums">
+                {raft ? `Term ${raft.term}` : UNKNOWN}
+              </span>
+            </div>
+            <div className="text-[11px] text-muted-foreground mt-1">
+              {online ? health?.reason : node.error.message}
+            </div>
+          </div>
+
+          <RolePill role={raft?.state ?? null} />
+        </div>
+      </div>
+
+      {/* Replaces the animated bars that used to pulse on every row regardless
+          of whether the node was reachable. These are the node's own numbers. */}
+      <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        <Field label="Commit" value={fmtNum(raft?.commitIndex)} />
+        <Field label="Applied" value={fmtNum(raft?.lastApplied)} />
+        <Field
+          label="Keys"
+          value={fmtNum(online ? node.snapshot.kv.keys : null)}
+          title="Keys in this node's local state machine"
+        />
+        <Field
+          label={raft?.isLeader ? "Uptime" : "Leader contact"}
+          value={
+            raft
+              ? raft.isLeader
+                ? fmtDuration(raft.uptimeSeconds)
+                : fmtAgo(raft.msSinceLeaderContact)
+              : UNKNOWN
+          }
+        />
       </div>
     </motion.div>
   );

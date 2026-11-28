@@ -1,109 +1,119 @@
-version: '3.8'
-
+# Three-node Raft cluster plus the dashboard.
+#
+# Node ids are node1/node2/node3 and must stay that way: the dashboard matches
+# a node's configured id against the id the node reports for itself, the leader
+# names its peers by id in membership changes, and the Failure Lab addresses a
+# partition target by id. This file previously passed -id=1/2/3 while the
+# dashboard and scripts/start_cluster.sh used node1/2/3, so nothing lined up.
+#
+#   docker compose up --build
+#   dashboard  http://localhost:8080
+#   node HTTP  http://localhost:8001 .. :8003
+#
 services:
-  # Node 1 - Initial Leader
   node1:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: raft-node-1
     hostname: node1
     ports:
-      - "8001:8000"  # HTTP API
-      - "9001:9000"  # Raft gRPC
+      - "127.0.0.1:8001:8000" # HTTP API + /metrics + SSE
     environment:
-      LOG_LEVEL: INFO
       DATA_DIR: /app/data
+      # The /chaos/* endpoints are off by default in the binary. This compose
+      # file is a local demo stack, and the dashboard's Failure Lab is useless
+      # without them, so they are enabled here explicitly rather than silently.
+      ENABLE_CHAOS: "${ENABLE_CHAOS:-false}"
     volumes:
       - node1_data:/app/data
     command:
-      - ./raft-node
-      - -id=1
+      # No "./raft-node" here: the Dockerfile sets ENTRYPOINT, and compose
+      # `command:` replaces CMD only. Repeating the binary made argv[1] a
+      # non-flag argument, which stops Go's flag.Parse() dead — every flag
+      # below was silently ignored and all three containers came up as the
+      # default id with no peers, i.e. three single-node clusters.
+      - -id=node1
       - -http_addr=:8000
+      # Listen on every interface so Docker can publish the port, but advertise
+      # the routable name, because that is how node2/node3 dial us and how the
+      # dashboard maps a peer entry back to a node.
       - -raft_addr=:9000
+      - -advertise_addr=node1:9000
       - -peers=node2:9000,node3:9000
     networks:
       - raft-network
     restart: unless-stopped
-    depends_on:
-      - node2
-      - node3
 
-  # Node 2 - Follower
   node2:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: raft-node-2
     hostname: node2
     ports:
-      - "8002:8000"  # HTTP API
-      - "9002:9000"  # Raft gRPC
+      - "127.0.0.1:8002:8000"
     environment:
-      LOG_LEVEL: INFO
       DATA_DIR: /app/data
+      ENABLE_CHAOS: "${ENABLE_CHAOS:-false}"
     volumes:
       - node2_data:/app/data
     command:
-      - ./raft-node
-      - -id=2
+      - -id=node2
       - -http_addr=:8000
       - -raft_addr=:9000
+      - -advertise_addr=node2:9000
       - -peers=node1:9000,node3:9000
     networks:
       - raft-network
     restart: unless-stopped
 
-  # Node 3 - Follower
   node3:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: raft-node-3
     hostname: node3
     ports:
-      - "8003:8000"  # HTTP API
-      - "9003:9000"  # Raft gRPC
+      - "127.0.0.1:8003:8000"
     environment:
-      LOG_LEVEL: INFO
       DATA_DIR: /app/data
+      ENABLE_CHAOS: "${ENABLE_CHAOS:-false}"
     volumes:
       - node3_data:/app/data
     command:
-      - ./raft-node
-      - -id=3
+      - -id=node3
       - -http_addr=:8000
       - -raft_addr=:9000
+      - -advertise_addr=node3:9000
       - -peers=node1:9000,node2:9000
     networks:
       - raft-network
     restart: unless-stopped
 
-  # Frontend Dashboard (TanStack Start + Nitro)
-  # Runs on port 8080, accessible via http://localhost:8080
-  # Communicates with backend nodes via the raft-network Docker bridge
+  # TanStack Start dashboard, served by Nitro.
   frontend:
     build:
       context: .
       dockerfile: Dockerfile.frontend
-    container_name: raft-frontend
     hostname: frontend
     ports:
-      - "8080:3000"  # Frontend on port 3000 (Nitro node-server default), mapped to 8080 on host
+      - "127.0.0.1:8080:3000"
     environment:
-      # Backend node addresses for frontend client-side API calls (browser)
-      # Using host-mapped ports (8001-8003) so the browser can reach them via localhost
-      VITE_RAFT_NODES: "http://localhost:8001,http://localhost:8002,http://localhost:8003"
+      # RAFT_NODES is read by the server at request time, so the same image
+      # works against any cluster. VITE_RAFT_NODES was baked into the client
+      # bundle at build time, which meant changing it here did nothing at all.
+      #
+      # The addresses are the host-published ports because the *browser* makes
+      # these calls, and it resolves names on the host, not on raft-network.
+      RAFT_NODES: "node1=http://localhost:8001,node2=http://localhost:8002,node3=http://localhost:8003"
       NODE_ENV: production
-      HOST: 0.0.0.0
-      PORT: 3000
+      HOST: "0.0.0.0"
+      PORT: "3000"
     networks:
       - raft-network
     restart: unless-stopped
     depends_on:
-      - node1
-      - node2
-      - node3
+      node1: {condition: service_healthy}
+      node2: {condition: service_healthy}
+      node3: {condition: service_healthy}
 
 volumes:
   node1_data:
@@ -116,4 +126,3 @@ volumes:
 networks:
   raft-network:
     driver: bridge
-
